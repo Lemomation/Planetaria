@@ -1055,7 +1055,7 @@ impl PlanetariaApp {
                                                 ..
                                             }) => {
                                                 self.menu_error = None;
-                                                self.legacy_upgrade_target = Some(sum);
+                                                self.legacy_upgrade_target = Some(*sum);
                                             }
                                             Err(LoadWorldError::LegacyFormat {
                                                 summary: None,

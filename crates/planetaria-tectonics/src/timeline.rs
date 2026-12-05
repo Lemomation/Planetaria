@@ -185,8 +185,7 @@ impl TectonicTimeline {
                         let mut signed = 0.0f64;
                         let mut kind = BoundaryKind::Interior;
 
-                        for k in 0..4 {
-                            let n_idx = nbrs[idx][k];
+                        for &n_idx in &nbrs[idx] {
                             let npid = plate_ids[n_idx];
                             if npid != pid {
                                 let pb = &plates[npid as usize];

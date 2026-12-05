@@ -13,7 +13,7 @@ pub enum LoadWorldError {
     Io(String),
     LegacyFormat {
         id: String,
-        summary: Option<WorldSummary>,
+        summary: Option<Box<WorldSummary>>,
         message: String,
     },
 }
@@ -142,7 +142,8 @@ pub fn load_world_checked(id: &str) -> Result<TectonicWorld, LoadWorldError> {
 
     let summary = fs::read_to_string(&meta_path)
         .ok()
-        .and_then(|s| serde_json::from_str::<WorldSummary>(&s).ok());
+        .and_then(|s| serde_json::from_str::<WorldSummary>(&s).ok())
+        .map(Box::new);
 
     if bytes.starts_with(PLANET_MAGIC_V2) {
         return bincode::deserialize(&bytes[PLANET_MAGIC_V2.len()..])

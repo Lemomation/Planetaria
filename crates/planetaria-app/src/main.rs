@@ -1853,7 +1853,7 @@ impl PlanetariaApp {
 
                     painter.line_segment(
                         [egui::pos2(mid_x, rect.top()), egui::pos2(mid_x, rect.bottom())],
-                        egui::Stroke::new(1.5, TEAL_BORDER.linear_multiply(0.55)),
+                        egui::Stroke::new(1.5_f32, TEAL_BORDER.linear_multiply(0.55)),
                     );
                     let badge = |pos: egui::Pos2, text: &str| {
                         let b_rect = egui::Rect::from_min_size(pos, egui::vec2(170.0, 24.0));
@@ -1865,7 +1865,7 @@ impl PlanetariaApp {
                         painter.rect_stroke(
                             b_rect,
                             6.0,
-                            egui::Stroke::new(1.0, TEAL_BORDER.linear_multiply(0.5)),
+                            egui::Stroke::new(1.0_f32, TEAL_BORDER.linear_multiply(0.5)),
                         );
                         painter.text(
                             b_rect.center(),

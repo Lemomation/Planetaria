@@ -1,12 +1,14 @@
 [Setup]
 AppId={{8D6E4A29-9F42-4B7E-A71C-3E5B9A1D4E02}
 AppName=Planetaria
-AppVersion=0.3.0
+AppVersion=0.4.0
 AppPublisher=Lemomation
 AppPublisherURL=https://github.com/Lemomation/Planetaria
 DefaultDirName={autopf}\Planetaria
 DefaultGroupName=Planetaria
 PrivilegesRequired=lowest
+CloseApplications=yes
+RestartApplications=yes
 OutputDir=..\dist
 OutputBaseFilename=Planetaria-Setup
 Compression=lzma2

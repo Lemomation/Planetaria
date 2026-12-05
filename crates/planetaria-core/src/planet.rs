@@ -68,6 +68,8 @@ pub struct PlanetConfig {
     pub rotation_hours: f64,
     pub plate_count: usize,
     pub continental_fraction: f64,
+    #[serde(default)]
+    pub notes: String,
 }
 
 impl Default for PlanetConfig {
@@ -90,6 +92,7 @@ impl PlanetConfig {
                 rotation_hours: 24.0,
                 plate_count: 15,
                 continental_fraction: 0.32,
+                notes: String::new(),
             },
             PlanetArchetype::SuperEarth => Self {
                 seed,
@@ -102,6 +105,7 @@ impl PlanetConfig {
                 rotation_hours: 18.0,
                 plate_count: 22,
                 continental_fraction: 0.38,
+                notes: String::new(),
             },
             PlanetArchetype::SubEarth => Self {
                 seed,
@@ -114,6 +118,7 @@ impl PlanetConfig {
                 rotation_hours: 24.6,
                 plate_count: 8,
                 continental_fraction: 0.65,
+                notes: String::new(),
             },
             PlanetArchetype::OceanWorld => Self {
                 seed,
@@ -126,6 +131,7 @@ impl PlanetConfig {
                 rotation_hours: 21.0,
                 plate_count: 14,
                 continental_fraction: 0.12,
+                notes: String::new(),
             },
             PlanetArchetype::IceWorld => Self {
                 seed,
@@ -138,6 +144,7 @@ impl PlanetConfig {
                 rotation_hours: 32.0,
                 plate_count: 10,
                 continental_fraction: 0.25,
+                notes: String::new(),
             },
             PlanetArchetype::GasGiant => Self {
                 seed,
@@ -150,6 +157,7 @@ impl PlanetConfig {
                 rotation_hours: 10.5,
                 plate_count: 12,
                 continental_fraction: 0.0,
+                notes: String::new(),
             },
         }
     }

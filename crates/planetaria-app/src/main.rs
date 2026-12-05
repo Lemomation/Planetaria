@@ -1,20 +1,23 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod globe_renderer;
+mod updater;
 
 use eframe::egui;
 use glam::{DVec3, Mat4, Vec3};
 use globe_renderer::{ray_sphere_intersect, StreamedGlobeRenderer, ViewMode};
 use planetaria_core::{
-    dir_to_lat_lon, great_circle_distance_km, DifferentiationProfile, PlanetArchetype,
-    PlanetConfig, SplitMix64,
+    dir_to_lat_lon, face_uv_to_sphere, great_circle_distance_km, DifferentiationProfile,
+    PlanetArchetype, PlanetConfig, SplitMix64,
 };
-use planetaria_streaming::TileStreamer;
+use planetaria_streaming::{tile_uv_bounds, TileStreamer};
 use planetaria_tectonics::{
     delete_world, format_bytes, list_worlds, load_world, save_world, worlds_dir, TectonicWorld,
     WorldSnapshot, WorldSummary,
 };
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use updater::{download_and_install_update, spawn_update_check, UpdateStatus};
 
 // Palette steered by menu.png + Google Earth dark slate aesthetic
 const BG_CHROME: egui::Color32 = egui::Color32::from_rgb(42, 45, 50);
@@ -44,11 +47,12 @@ enum EditorTool {
     Smooth,
     Flatten,
     River,
+    RefineSector,
     Measure,
 }
 
 impl EditorTool {
-    const ALL: [EditorTool; 8] = [
+    const ALL: [EditorTool; 9] = [
         EditorTool::Orbit,
         EditorTool::Raise,
         EditorTool::Lower,
@@ -56,6 +60,7 @@ impl EditorTool {
         EditorTool::Smooth,
         EditorTool::Flatten,
         EditorTool::River,
+        EditorTool::RefineSector,
         EditorTool::Measure,
     ];
 
@@ -68,6 +73,7 @@ impl EditorTool {
             EditorTool::Smooth => "Smooth (S)",
             EditorTool::Flatten => "Flatten (F)",
             EditorTool::River => "River / Lake (W)",
+            EditorTool::RefineSector => "Refine Region (D)",
             EditorTool::Measure => "Measure Distance (U)",
         }
     }
@@ -81,6 +87,7 @@ impl EditorTool {
             EditorTool::Smooth => "〰",
             EditorTool::Flatten => "▬",
             EditorTool::River => "🌊",
+            EditorTool::RefineSector => "⊞",
             EditorTool::Measure => "📏",
         }
     }
@@ -119,6 +126,7 @@ struct PlanetariaApp {
     saved_worlds: Vec<WorldSummary>,
     search_query: String,
     menu_error: Option<String>,
+    update_status: Arc<Mutex<UpdateStatus>>,
 
     // Wizard state
     draft_config: PlanetConfig,
@@ -135,6 +143,8 @@ struct PlanetariaApp {
     brush_radius_deg: f32,
     brush_strength: f32,
     brush_falloff: f32,
+    prev_brush_dir: Option<DVec3>,
+    brush_trail: VecDeque<(DVec3, f64)>,
     yaw: f32,
     pitch: f32,
     zoom: f32,
@@ -152,6 +162,9 @@ impl PlanetariaApp {
             .wgpu_render_state
             .as_ref()
             .map(StreamedGlobeRenderer::new);
+
+        let update_status = Arc::new(Mutex::new(UpdateStatus::Checking));
+        spawn_update_check(Arc::clone(&update_status));
 
         let mut rng = SplitMix64::new(9001);
         let mut stars = Vec::with_capacity(340);
@@ -172,8 +185,9 @@ impl PlanetariaApp {
             saved_worlds,
             search_query: String::new(),
             menu_error: None,
+            update_status,
             draft_config: PlanetConfig::default(),
-            draft_resolution: 96,
+            draft_resolution: 128,
             sim_job: None,
             renderer,
             active: None,
@@ -181,9 +195,11 @@ impl PlanetariaApp {
             tool: EditorTool::Orbit,
             tools_expanded: true,
             show_grid: false,
-            brush_radius_deg: 10.0,
-            brush_strength: 0.45,
-            brush_falloff: 1.8,
+            brush_radius_deg: 8.0,
+            brush_strength: 0.55,
+            brush_falloff: 1.5,
+            prev_brush_dir: None,
+            brush_trail: VecDeque::new(),
             yaw: 0.5,
             pitch: 0.25,
             zoom: 2.75,
@@ -228,7 +244,6 @@ impl PlanetariaApp {
 
     fn open_world_into_explorer(&mut self, id: Option<String>, world: TectonicWorld) {
         let world_arc = Arc::new(world);
-        // 128 MB LRU tile cache budget keeps RAM bounded while zooming down to LOD 6
         let streamer = TileStreamer::new(Arc::clone(&world_arc), 128 * 1024 * 1024);
         self.active = Some(ActivePlanet {
             id,
@@ -244,6 +259,8 @@ impl PlanetariaApp {
         self.tool = EditorTool::Orbit;
         self.measure_a = None;
         self.measure_b = None;
+        self.prev_brush_dir = None;
+        self.brush_trail.clear();
         self.yaw = 0.5;
         self.pitch = 0.25;
         self.zoom = 2.75;
@@ -330,8 +347,83 @@ impl PlanetariaApp {
         });
     }
 
+    fn ui_update_banner(&mut self, ui: &mut egui::Ui) {
+        let snapshot = self
+            .update_status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(UpdateStatus::UpToDate);
+
+        match snapshot {
+            UpdateStatus::Available {
+                version,
+                download_url,
+            } => {
+                egui::Frame::none()
+                    .fill(TEAL_FILL)
+                    .stroke(egui::Stroke::new(1.2_f32, TEAL_BORDER))
+                    .rounding(8.0)
+                    .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "🚀 New version {} is available!",
+                                    version
+                                ))
+                                .strong()
+                                .color(TEXT_LIGHT),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Download & Install Update").clicked() {
+                                        download_and_install_update(
+                                            version,
+                                            download_url,
+                                            Arc::clone(&self.update_status),
+                                        );
+                                    }
+                                },
+                            );
+                        });
+                    });
+                ui.add_space(10.0);
+            }
+            UpdateStatus::Downloading { version } => {
+                egui::Frame::none()
+                    .fill(BG_SEARCH)
+                    .rounding(8.0)
+                    .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "⏳ Downloading Planetaria {} installer... app will restart automatically.",
+                                version
+                            ))
+                            .color(TEAL_BORDER),
+                        );
+                    });
+                ui.add_space(10.0);
+            }
+            _ => {}
+        }
+    }
+
     fn ui_main_menu(&mut self, ctx: &egui::Context) {
         let total_bytes: u64 = self.saved_worlds.iter().map(|w| w.file_size_bytes).sum();
+        let upd_text = match self
+            .update_status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(UpdateStatus::UpToDate)
+        {
+            UpdateStatus::Checking => "Checking for updates...".to_string(),
+            UpdateStatus::UpToDate => format!("v{} (Up to date)", env!("CARGO_PKG_VERSION")),
+            UpdateStatus::Available { version, .. } => format!("Update {} ready", version),
+            UpdateStatus::Downloading { .. } => "Downloading update...".to_string(),
+            UpdateStatus::Failed(_) => format!("v{} (Offline)", env!("CARGO_PKG_VERSION")),
+        };
 
         egui::SidePanel::left("menu_sidebar")
             .exact_width(250.0)
@@ -395,11 +487,25 @@ impl PlanetariaApp {
                         .size(10.5)
                         .color(TEXT_MUTED),
                 );
+
+                ui.add_space(18.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("APP VERSION").size(11.0).color(TEXT_MUTED));
+                ui.label(egui::RichText::new(upd_text).size(12.0).color(TEXT_LIGHT));
+                if ui.small_button("↻ Check Updates").clicked() {
+                    if let Ok(mut g) = self.update_status.lock() {
+                        *g = UpdateStatus::Checking;
+                    }
+                    spawn_update_check(Arc::clone(&self.update_status));
+                }
             });
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(BG_CHROME).inner_margin(12.0))
             .show(ctx, |ui| {
+                self.ui_update_banner(ui);
+
                 ui.horizontal(|ui| {
                     egui::Frame::none()
                         .fill(BG_SEARCH)
@@ -516,12 +622,23 @@ impl PlanetariaApp {
                                             continue;
                                         }
 
-                                        ui.label(
-                                            egui::RichText::new(&w.name)
-                                                .size(14.0)
-                                                .strong()
-                                                .color(TEXT_LIGHT),
-                                        );
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(&w.name)
+                                                    .size(14.0)
+                                                    .strong()
+                                                    .color(TEXT_LIGHT),
+                                            );
+                                            if !w.notes.trim().is_empty() {
+                                                let preview: String =
+                                                    w.notes.chars().take(48).collect();
+                                                ui.label(
+                                                    egui::RichText::new(preview)
+                                                        .size(11.0)
+                                                        .color(TEXT_MUTED),
+                                                );
+                                            }
+                                        });
                                         ui.label(
                                             egui::RichText::new(w.archetype.label())
                                                 .size(13.0)
@@ -580,46 +697,74 @@ impl PlanetariaApp {
         let preview = DifferentiationProfile::from_config(&self.draft_config);
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG_CHROME).inner_margin(24.0))
+            .frame(egui::Frame::none().fill(BG_CHROME).inner_margin(18.0))
             .show(ctx, |ui| {
+                // Full-width Top Header
                 ui.horizontal(|ui| {
-                    if ui.button("← Back to Main Menu").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new("← Back to Main Menu")
+                                .fill(BG_PANEL)
+                                .min_size(egui::vec2(150.0, 34.0))
+                                .rounding(8.0),
+                        )
+                        .clicked()
+                    {
                         self.screen = AppScreen::MainMenu;
                     }
-                    ui.add_space(12.0);
+                    ui.add_space(16.0);
                     ui.heading(
-                        egui::RichText::new("Phase 1: Planetary Formation Setup")
-                            .size(22.0)
+                        egui::RichText::new("Phase 1: Planetary Formation & Geophysics Studio")
+                            .size(24.0)
                             .color(TEXT_LIGHT),
                     );
                 });
 
-                ui.add_space(16.0);
+                ui.add_space(14.0);
 
+                // Full-height two-column studio layout
+                let full_size = ui.available_size();
                 egui::Frame::none()
                     .fill(BG_PANEL)
                     .rounding(14.0)
                     .inner_margin(24.0)
                     .show(ui, |ui| {
-                        ui.columns(2, |cols| {
-                            cols[0].label(
-                                egui::RichText::new("PLANETARY PARAMETERS")
-                                    .size(12.0)
-                                    .color(TEXT_MUTED),
-                            );
-                            cols[0].add_space(10.0);
+                        ui.set_min_size(full_size - egui::vec2(48.0, 48.0));
 
-                            cols[0].horizontal(|ui| {
-                                ui.label("Planet Name:");
-                                ui.text_edit_singleline(&mut self.draft_config.name);
-                            });
+                        // Stylized larger sliders for the creation studio
+                        let prev_spacing = ui.style().spacing.clone();
+                        let prev_visuals = ui.style().visuals.clone();
+                        ui.style_mut().spacing.slider_width = 290.0;
+                        ui.style_mut().spacing.interact_size.y = 28.0;
+                        ui.style_mut().spacing.item_spacing.y = 11.0;
+                        ui.style_mut().visuals.selection.bg_fill = TEAL_FILL;
+                        ui.style_mut().visuals.widgets.inactive.bg_fill = BG_SEARCH;
+                        ui.style_mut().visuals.widgets.active.bg_fill = TEAL_BORDER;
+
+                        ui.columns(2, |cols| {
+                            // LEFT COLUMN: Stylized Sliders + World Notes
+                            cols[0].label(
+                                egui::RichText::new("PLANETARY FORMATION PARAMETERS")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(TEAL_BORDER),
+                            );
                             cols[0].add_space(8.0);
 
                             cols[0].horizontal(|ui| {
-                                ui.label("Archetype:");
+                                ui.label(egui::RichText::new("Planet Name:").size(14.0));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.draft_config.name)
+                                        .desired_width(240.0)
+                                        .font(egui::TextStyle::Body),
+                                );
+                            });
+
+                            cols[0].horizontal(|ui| {
+                                ui.label(egui::RichText::new("Archetype:").size(14.0));
                                 egui::ComboBox::from_id_salt("wizard_arch")
                                     .selected_text(self.draft_config.archetype.label())
-                                    .width(220.0)
+                                    .width(260.0)
                                     .show_ui(ui, |ui| {
                                         for arch in PlanetArchetype::ALL {
                                             if ui
@@ -632,16 +777,18 @@ impl PlanetariaApp {
                                             {
                                                 let seed = self.draft_config.seed;
                                                 let name = self.draft_config.name.clone();
+                                                let notes = self.draft_config.notes.clone();
                                                 self.draft_config = PlanetConfig::preset(arch, seed);
                                                 if !name.trim().is_empty() && name != "Terra Nova" {
                                                     self.draft_config.name = name;
                                                 }
+                                                self.draft_config.notes = notes;
                                             }
                                         }
                                     });
                             });
 
-                            cols[0].add_space(10.0);
+                            cols[0].add_space(6.0);
                             cols[0].add(
                                 egui::Slider::new(
                                     &mut self.draft_config.radius_km,
@@ -655,14 +802,14 @@ impl PlanetariaApp {
                                     &mut self.draft_config.core_mass_fraction,
                                     0.05..=0.70,
                                 )
-                                .text("Core Mass Fraction (Density)"),
+                                .text("Core Mass Fraction"),
                             );
                             cols[0].add(
                                 egui::Slider::new(
                                     &mut self.draft_config.internal_heat_norm,
                                     0.1..=2.5,
                                 )
-                                .text("Internal Radiogenic Heat"),
+                                .text("Internal Heat"),
                             );
                             cols[0].add(
                                 egui::Slider::new(&mut self.draft_config.plate_count, 4..=36)
@@ -680,91 +827,168 @@ impl PlanetariaApp {
                                     &mut self.draft_config.water_coverage_target,
                                     0.0..=0.98,
                                 )
-                                .text("Ocean / Water Coverage"),
+                                .text("Ocean Coverage"),
                             );
-                            cols[0].add_space(8.0);
+
                             cols[0].horizontal(|ui| {
-                                ui.label("Seed:");
+                                ui.label(egui::RichText::new("World Seed:").size(14.0));
                                 ui.add(egui::DragValue::new(&mut self.draft_config.seed));
                                 if ui.button("🎲 Randomize").clicked() {
                                     self.draft_config.seed =
                                         self.draft_config.seed.wrapping_add(137);
                                 }
+                                ui.add_space(12.0);
+                                ui.label("Grid:");
+                                ui.selectable_value(&mut self.draft_resolution, 96, "96");
+                                ui.selectable_value(&mut self.draft_resolution, 128, "128");
                             });
 
-                            cols[0].add_space(8.0);
-                            cols[0].horizontal(|ui| {
-                                ui.label("Simulation Grid:");
-                                ui.selectable_value(&mut self.draft_resolution, 96, "Standard (96)");
-                                ui.selectable_value(&mut self.draft_resolution, 128, "Detailed (128)");
-                            });
-
-                            cols[1].label(
-                                egui::RichText::new("DIFFERENTIATION & GEOPHYSICS PREVIEW")
-                                    .size(12.0)
-                                    .color(TEXT_MUTED),
+                            cols[0].add_space(12.0);
+                            cols[0].label(
+                                egui::RichText::new("WORLD BUILDING NOTES & LORE")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(TEAL_BORDER),
                             );
-                            cols[1].add_space(12.0);
+                            cols[0].add_space(4.0);
+                            cols[0].add(
+                                egui::TextEdit::multiline(&mut self.draft_config.notes)
+                                    .hint_text("Write lore, geological history, tectonic notes, or worldbuilding goals for this planet...")
+                                    .desired_rows(6)
+                                    .desired_width(f32::INFINITY),
+                            );
 
+                            // RIGHT COLUMN: Interior Cross-Section Diagram + Geophysics + CTA
+                            cols[1].label(
+                                egui::RichText::new("INTERIOR DIFFERENTIATION & GEOPHYSICS")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(TEAL_BORDER),
+                            );
+                            cols[1].add_space(8.0);
+
+                            // Interactive Cross-Section Diagram
+                            let (diag_rect, _) = cols[1].allocate_exact_size(
+                                egui::vec2(cols[1].available_width(), 220.0),
+                                egui::Sense::hover(),
+                            );
+                            let dp = cols[1].painter_at(diag_rect);
+                            dp.rect_filled(diag_rect, 12.0, BG_SEARCH);
+                            let center = diag_rect.center() + egui::vec2(-70.0, 0.0);
+                            let outer_r = 86.0_f32;
+                            let core_ratio = (preview.core_radius_km
+                                / self.draft_config.radius_km.max(1.0))
+                            .clamp(0.15, 0.85) as f32;
+
+                            // Atmosphere halo
+                            let atmo_col = match self.draft_config.archetype {
+                                PlanetArchetype::SubEarth => {
+                                    egui::Color32::from_rgba_unmultiplied(210, 110, 60, 75)
+                                }
+                                PlanetArchetype::GasGiant => {
+                                    egui::Color32::from_rgba_unmultiplied(220, 175, 110, 80)
+                                }
+                                _ => egui::Color32::from_rgba_unmultiplied(70, 155, 235, 80),
+                            };
+                            dp.circle_filled(center, outer_r + 7.0, atmo_col);
+                            // Crust / Surface shell
+                            dp.circle_filled(center, outer_r, TEAL_FILL);
+                            // Silicate Mantle
+                            dp.circle_filled(
+                                center,
+                                outer_r * 0.94,
+                                egui::Color32::from_rgb(156, 62, 34),
+                            );
+                            // Liquid Outer Core
+                            dp.circle_filled(
+                                center,
+                                outer_r * core_ratio,
+                                if preview.has_liquid_outer_core {
+                                    egui::Color32::from_rgb(235, 145, 45)
+                                } else {
+                                    egui::Color32::from_rgb(130, 115, 105)
+                                },
+                            );
+                            // Solid Inner Core
+                            dp.circle_filled(
+                                center,
+                                outer_r * core_ratio * 0.48,
+                                egui::Color32::from_rgb(252, 224, 142),
+                            );
+
+                            // Legend beside cross-section
+                            let lx = center.x + outer_r + 24.0;
+                            let mut ly = diag_rect.top() + 34.0;
+                            for (col, txt) in [
+                                (egui::Color32::from_rgb(252, 224, 142), "Solid Inner Core"),
+                                (egui::Color32::from_rgb(235, 145, 45), "Liquid Outer Core"),
+                                (egui::Color32::from_rgb(156, 62, 34), "Silicate Mantle"),
+                                (TEAL_FILL, "Crust & Oceans"),
+                            ] {
+                                dp.circle_filled(egui::pos2(lx, ly), 6.0, col);
+                                dp.text(
+                                    egui::pos2(lx + 14.0, ly),
+                                    egui::Align2::LEFT_CENTER,
+                                    txt,
+                                    egui::FontId::proportional(13.0),
+                                    TEXT_LIGHT,
+                                );
+                                ly += 32.0;
+                            }
+
+                            cols[1].add_space(12.0);
                             egui::Frame::none()
                                 .fill(BG_SEARCH)
                                 .rounding(10.0)
                                 .inner_margin(16.0)
                                 .show(&mut cols[1], |ui| {
+                                    ui.set_min_width(ui.available_width());
                                     ui.label(format!(
-                                        "Surface Gravity:  {:.2} m/s² ({:.2} g)",
+                                        "Surface Gravity:  {:.2} m/s²  ({:.2} g)",
                                         preview.surface_gravity_ms2,
                                         preview.surface_gravity_ms2 / 9.81
                                     ));
                                     ui.label(format!(
-                                        "Mean Density:  {:.2} g/cm³",
-                                        preview.mean_density_g_cm3
+                                        "Mean Density:  {:.2} g/cm³   •   Escape Vel: {:.2} km/s",
+                                        preview.mean_density_g_cm3, preview.escape_velocity_kms
                                     ));
                                     ui.label(format!(
-                                        "Escape Velocity:  {:.2} km/s",
-                                        preview.escape_velocity_kms
-                                    ));
-                                    ui.label(format!(
-                                        "Metallic Core Radius:  {:.0} km",
-                                        preview.core_radius_km
-                                    ));
-                                    ui.label(format!(
-                                        "Silicate Mantle Thickness:  {:.0} km",
-                                        preview.mantle_thickness_km
+                                        "Metallic Core:  {:.0} km   •   Mantle: {:.0} km",
+                                        preview.core_radius_km, preview.mantle_thickness_km
                                     ));
                                     ui.label(format!(
                                         "Tectonic Regime:  {}",
                                         preview.tectonic_regime.label()
                                     ));
                                     ui.label(format!(
-                                        "Magnetosphere:  {}",
+                                        "Magnetosphere:  {}   •   Max Relief: ±{:.1} km",
                                         if preview.has_magnetosphere {
                                             "Active Dynamo"
                                         } else {
                                             "None"
-                                        }
-                                    ));
-                                    ui.label(format!(
-                                        "Gravity-Limited Relief:  ±{:.1} km",
+                                        },
                                         preview.max_relief_km * 0.5
                                     ));
                                 });
 
-                            cols[1].add_space(24.0);
+                            cols[1].add_space(18.0);
                             let go_btn = egui::Button::new(
                                 egui::RichText::new("🚀  Run Planetary Formation Simulation")
-                                    .size(16.0)
+                                    .size(17.0)
                                     .color(TEXT_LIGHT),
                             )
                             .fill(TEAL_FILL)
                             .stroke(egui::Stroke::new(2.0_f32, TEAL_BORDER))
                             .rounding(10.0)
-                            .min_size(egui::vec2(320.0, 48.0));
+                            .min_size(egui::vec2(cols[1].available_width(), 54.0));
 
                             if cols[1].add(go_btn).clicked() {
                                 self.start_simulation_job();
                             }
                         });
+
+                        ui.style_mut().spacing = prev_spacing;
+                        ui.style_mut().visuals = prev_visuals;
                     });
             });
     }
@@ -843,6 +1067,8 @@ impl PlanetariaApp {
                 self.tool = EditorTool::Flatten;
             } else if i.key_pressed(egui::Key::W) {
                 self.tool = EditorTool::River;
+            } else if i.key_pressed(egui::Key::D) {
+                self.tool = EditorTool::RefineSector;
             } else if i.key_pressed(egui::Key::U) {
                 self.tool = EditorTool::Measure;
             } else if i.key_pressed(egui::Key::G) {
@@ -934,16 +1160,19 @@ impl PlanetariaApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let circle_btn = |ui: &mut egui::Ui, label: &str, active_state: bool, tip: &str| {
-                            ui.add(
-                                egui::Button::new(egui::RichText::new(label).color(TEXT_LIGHT))
+                        let circle_btn =
+                            |ui: &mut egui::Ui, label: &str, active_state: bool, tip: &str| {
+                                ui.add(
+                                    egui::Button::new(
+                                        egui::RichText::new(label).color(TEXT_LIGHT),
+                                    )
                                     .fill(if active_state { TEAL_FILL } else { BG_PANEL })
                                     .stroke(egui::Stroke::new(1.5_f32, TEAL_BORDER))
                                     .rounding(18.0)
                                     .min_size(egui::vec2(34.0, 34.0)),
-                            )
-                            .on_hover_text(tip)
-                        };
+                                )
+                                .on_hover_text(tip)
+                            };
 
                         if circle_btn(
                             ui,
@@ -1011,7 +1240,7 @@ impl PlanetariaApp {
             return;
         }
 
-        // Collapsible Physical Tools Sidebar (Full drawer OR slim icon rail)
+        // Collapsible Physical Tools Sidebar
         let panel_width = if self.tools_expanded { 242.0 } else { 54.0 };
         egui::SidePanel::left("explorer_tools_panel")
             .exact_width(panel_width)
@@ -1022,7 +1251,9 @@ impl PlanetariaApp {
                         for t in EditorTool::ALL {
                             let selected = self.tool == t;
                             let btn = egui::Button::new(
-                                egui::RichText::new(t.short_icon()).size(15.0).color(TEXT_LIGHT),
+                                egui::RichText::new(t.short_icon())
+                                    .size(15.0)
+                                    .color(TEXT_LIGHT),
                             )
                             .fill(if selected { TEAL_FILL } else { BG_CHROME })
                             .stroke(if selected {
@@ -1082,22 +1313,31 @@ impl PlanetariaApp {
                                 .color(TEXT_MUTED),
                         );
                         ui.add(
-                            egui::Slider::new(&mut self.brush_radius_deg, 2.0..=30.0)
+                            egui::Slider::new(&mut self.brush_radius_deg, 1.5..=28.0)
                                 .text("Radius (°)"),
                         );
                         ui.add(
-                            egui::Slider::new(&mut self.brush_strength, 0.1..=1.5)
+                            egui::Slider::new(&mut self.brush_strength, 0.1..=2.0)
                                 .text("Strength"),
                         );
                         ui.add(
-                            egui::Slider::new(&mut self.brush_falloff, 0.8..=3.5)
+                            egui::Slider::new(&mut self.brush_falloff, 0.6..=2.5)
                                 .text("Falloff"),
                         );
                     } else if self.tool == EditorTool::River {
                         ui.add_space(10.0);
                         ui.label(
                             egui::RichText::new(
-                                "Click high land to spawn a spring. Water flows downhill to the sea or carves a basin lake.",
+                                "Click high land to spawn a spring. Water flows downhill to the sea or a topographic lake.",
+                            )
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                        );
+                    } else if self.tool == EditorTool::RefineSector {
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Click any region on the globe to unlock a 64×64 localized high-detail sector.",
                             )
                             .size(11.5)
                             .color(TEXT_MUTED),
@@ -1106,7 +1346,7 @@ impl PlanetariaApp {
                         ui.add_space(10.0);
                         ui.label(
                             egui::RichText::new(
-                                "Click two points on the globe to measure distance directly on the arc.",
+                                "Click two points on the globe. Distance & Clear button appear directly on the arc (or press Esc).",
                             )
                             .size(11.5)
                             .color(TEXT_MUTED),
@@ -1127,8 +1367,10 @@ impl PlanetariaApp {
                         ui.label(format!("Radius: {:.0} km", active.world.config.radius_km));
                         ui.label(format!("Gravity: {:.2} m/s²", d.surface_gravity_ms2));
                         ui.label(format!("Density: {:.2} g/cm³", d.mean_density_g_cm3));
-                        ui.label(format!("Regime: {}", d.tectonic_regime.label()));
-                        ui.label(format!("Plates: {}", active.world.plates.len()));
+                        ui.label(format!(
+                            "Refined Sectors: {}",
+                            active.world.local_sectors.len()
+                        ));
                     }
 
                     if let Some(toast) = &self.status_toast {
@@ -1152,10 +1394,10 @@ impl PlanetariaApp {
                 let aspect = (rect.width() / rect.height().max(1.0)).max(0.1);
                 let eye = self.camera_eye();
                 let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
-                let proj = Mat4::perspective_rh(45.0_f32.to_radians(), aspect, 0.04, 20.0);
+                let proj = Mat4::perspective_rh(45.0_f32.to_radians(), aspect, 0.002, 20.0);
                 let mvp = proj * view;
 
-                // 1. Parallax 3D Starfield behind globe
+                // 1. Parallax 3D Starfield
                 let star_vp = proj * Mat4::look_at_rh(Vec3::ZERO, -eye.normalize(), Vec3::Y);
                 for &(s_dir, size, b) in &self.stars {
                     let clip = star_vp * s_dir.extend(1.0);
@@ -1173,14 +1415,14 @@ impl PlanetariaApp {
                     }
                 }
 
-                // Orbit & Zoom controls
+                // Orbit & Deep Zoom (`1.004` = ~25 km above surface -> triggers LOD 10!)
                 let orbit_drag = response.dragged_by(egui::PointerButton::Secondary)
                     || response.dragged_by(egui::PointerButton::Middle)
                     || (response.dragged_by(egui::PointerButton::Primary)
                         && matches!(self.tool, EditorTool::Orbit | EditorTool::Measure));
                 if orbit_drag {
                     let delta = response.drag_delta();
-                    let zoom_factor = ((self.zoom - 1.0) * 0.5).clamp(0.08, 1.0);
+                    let zoom_factor = ((self.zoom - 1.0) * 0.55).clamp(0.015, 1.0);
                     self.yaw -= delta.x * 0.007 * zoom_factor;
                     self.pitch = (self.pitch + delta.y * 0.007 * zoom_factor).clamp(-1.48, 1.48);
                     self.auto_rotate = false;
@@ -1189,8 +1431,8 @@ impl PlanetariaApp {
                 if response.hovered() {
                     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                     if scroll.abs() > 0.1 {
-                        let zoom_step = (self.zoom - 1.0).max(0.08) * 0.003;
-                        self.zoom = (self.zoom - scroll * zoom_step).clamp(1.08, 6.0);
+                        let zoom_step = (self.zoom - 1.0).max(0.004) * 0.003;
+                        self.zoom = (self.zoom - scroll * zoom_step).clamp(1.004, 6.0);
                     }
                 }
 
@@ -1218,7 +1460,19 @@ impl PlanetariaApp {
                     self.hover_info = None;
                 }
 
-                // Handle Physical Editing Tools & Measure
+                let now_sec = ctx.input(|i| i.time);
+                while let Some((_, t)) = self.brush_trail.front() {
+                    if now_sec - *t > 0.45 {
+                        self.brush_trail.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if !self.brush_trail.is_empty() {
+                    ctx.request_repaint();
+                }
+
+                // Tool Interactions
                 let mut world_edited = false;
                 if let Some(active) = &mut self.active {
                     if self.tool.is_brush() {
@@ -1233,6 +1487,7 @@ impl PlanetariaApp {
                                 }
                             }
                             if let Some(hit) = pointer_dir {
+                                self.brush_trail.push_back((hit, now_sec));
                                 let rad = (self.brush_radius_deg as f64).to_radians();
                                 let w = Arc::make_mut(&mut active.world);
                                 match self.tool {
@@ -1255,15 +1510,16 @@ impl PlanetariaApp {
                                     EditorTool::MountainRange => {
                                         w.paint_mountain_range(
                                             hit,
+                                            self.prev_brush_dir,
                                             rad,
-                                            self.brush_strength * 1.15,
+                                            self.brush_strength,
                                         );
                                     }
                                     EditorTool::Smooth => {
                                         w.paint_smooth(
                                             hit,
                                             rad,
-                                            (self.brush_strength * 0.4).clamp(0.05, 0.8),
+                                            (self.brush_strength * 0.45).clamp(0.1, 0.85),
                                         );
                                     }
                                     EditorTool::Flatten => {
@@ -1272,11 +1528,12 @@ impl PlanetariaApp {
                                             hit,
                                             rad,
                                             target,
-                                            (self.brush_strength * 0.4).clamp(0.05, 0.8),
+                                            (self.brush_strength * 0.65).clamp(0.35, 1.0),
                                         );
                                     }
                                     _ => {}
                                 }
+                                self.prev_brush_dir = Some(hit);
                                 active.dirty = true;
                                 world_edited = true;
                             }
@@ -1284,6 +1541,7 @@ impl PlanetariaApp {
                             active.undo_stack.push(snap);
                             active.redo_stack.clear();
                             active.flatten_target_km = None;
+                            self.prev_brush_dir = None;
                         }
                     } else if self.tool == EditorTool::River && response.clicked() {
                         if let Some(hit) = pointer_dir {
@@ -1293,6 +1551,19 @@ impl PlanetariaApp {
                             w.carve_river_from_source(hit);
                             active.dirty = true;
                             world_edited = true;
+                        }
+                    } else if self.tool == EditorTool::RefineSector && response.clicked() {
+                        if let Some(hit) = pointer_dir {
+                            active.undo_stack.push(active.world.snapshot());
+                            active.redo_stack.clear();
+                            let w = Arc::make_mut(&mut active.world);
+                            let sid = w.refine_sector_at(hit);
+                            active.dirty = true;
+                            world_edited = true;
+                            self.status_toast = Some(format!(
+                                "Refined sector {:?} ({}, {}) to 64×64 local detail",
+                                sid.face, sid.x, sid.y
+                            ));
                         }
                     } else if self.tool == EditorTool::Measure && response.clicked() {
                         if let Some(hit) = pointer_dir {
@@ -1349,10 +1620,8 @@ impl PlanetariaApp {
                     );
                 }
 
-                // Projection helper for 3D overlays (Lat/Lon Grid & On-Globe Measure)
                 let project_visible = |p: Vec3| -> Option<egui::Pos2> {
-                    // Exact spherical horizon visibility: p · eye > 1.0
-                    if p.dot(eye) <= 1.005 {
+                    if p.dot(eye) <= 1.003 {
                         return None;
                     }
                     let c = mvp * p.extend(1.0);
@@ -1366,16 +1635,94 @@ impl PlanetariaApp {
                     ))
                 };
 
-                // 3. Lat/Lon Graticule Grid + Equator + Poles
+                // 3. Highlight Refined Local Sectors when RefineSector tool is active
+                if self.tool == EditorTool::RefineSector {
+                    if let Some(active) = &self.active {
+                        for sid in active.world.local_sectors.keys() {
+                            let (u0, u1, v0, v1) = tile_uv_bounds(*sid);
+                            let corners = [(u0, v0), (u1, v0), (u1, v1), (u0, v1), (u0, v0)];
+                            let mut prev: Option<egui::Pos2> = None;
+                            for (cu, cv) in corners {
+                                let d = face_uv_to_sphere(sid.face, cu, cv);
+                                let p = Vec3::new(d.x as f32, d.y as f32, d.z as f32) * 1.008;
+                                if let Some(sp) = project_visible(p) {
+                                    if let Some(pp) = prev {
+                                        painter.line_segment(
+                                            [pp, sp],
+                                            egui::Stroke::new(1.8_f32, TEAL_BORDER),
+                                        );
+                                    }
+                                    prev = Some(sp);
+                                } else {
+                                    prev = None;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. Live Brush Cursor Ring & Fading Cursor Trail
+                if self.tool.is_brush() {
+                    for &(trail_dir, t) in &self.brush_trail {
+                        let age = ((now_sec - t) / 0.45).clamp(0.0, 1.0) as f32;
+                        let alpha = ((1.0 - age) * 180.0) as u8;
+                        let vt = Vec3::new(
+                            trail_dir.x as f32,
+                            trail_dir.y as f32,
+                            trail_dir.z as f32,
+                        ) * 1.008;
+                        if let Some(pt) = project_visible(vt) {
+                            painter.circle_filled(
+                                pt,
+                                3.5 * (1.0 - age * 0.5),
+                                egui::Color32::from_rgba_unmultiplied(72, 162, 184, alpha),
+                            );
+                        }
+                    }
+
+                    if let Some(hit) = pointer_dir {
+                        let rad = (self.brush_radius_deg as f64).to_radians();
+                        let ref_up = if hit.y.abs() < 0.9 {
+                            DVec3::Y
+                        } else {
+                            DVec3::X
+                        };
+                        let tu = hit.cross(ref_up).normalize();
+                        let tv = hit.cross(tu).normalize();
+                        let mut prev: Option<egui::Pos2> = None;
+                        for k in 0..=36 {
+                            let ang = (k as f64 / 36.0) * std::f64::consts::TAU;
+                            let tangent = tu * ang.cos() + tv * ang.sin();
+                            let rim = (hit * rad.cos() + tangent * rad.sin()).normalize();
+                            let vr = Vec3::new(rim.x as f32, rim.y as f32, rim.z as f32) * 1.009;
+                            if let Some(sp) = project_visible(vr) {
+                                if let Some(pp) = prev {
+                                    painter.line_segment(
+                                        [pp, sp],
+                                        egui::Stroke::new(1.8_f32, TEAL_BORDER),
+                                    );
+                                }
+                                prev = Some(sp);
+                            } else {
+                                prev = None;
+                            }
+                        }
+                    }
+                }
+
+                // 5. Lat/Lon Graticule Grid + Equator + Poles
                 if self.show_grid {
                     let subtle_line = egui::Color32::from_rgba_unmultiplied(170, 195, 215, 70);
                     let equator_stroke = egui::Stroke::new(2.0_f32, GOLD_ACCENT);
                     let grid_stroke = egui::Stroke::new(1.0_f32, subtle_line);
 
-                    // Latitude parallels (-60, -30, 0, +30, +60)
                     for lat_deg in [-60, -30, 0, 30, 60] {
                         let lat = (lat_deg as f32).to_radians();
-                        let stroke = if lat_deg == 0 { equator_stroke } else { grid_stroke };
+                        let stroke = if lat_deg == 0 {
+                            equator_stroke
+                        } else {
+                            grid_stroke
+                        };
                         let mut prev: Option<egui::Pos2> = None;
                         for step in 0..=72 {
                             let lon = (step as f32 / 72.0) * std::f32::consts::TAU;
@@ -1395,7 +1742,6 @@ impl PlanetariaApp {
                         }
                     }
 
-                    // Longitude meridians every 30°
                     for lon_deg in (0..360).step_by(30) {
                         let lon = (lon_deg as f32).to_radians();
                         let stroke = if lon_deg == 0 {
@@ -1423,7 +1769,6 @@ impl PlanetariaApp {
                         }
                     }
 
-                    // Mark North Pole, South Pole, and Equator
                     if let Some(np) = project_visible(Vec3::Y * 1.01) {
                         painter.circle_filled(np, 5.0, GOLD_ACCENT);
                         painter.text(
@@ -1444,7 +1789,6 @@ impl PlanetariaApp {
                             GOLD_ACCENT,
                         );
                     }
-                    // Equator label at camera-facing longitude
                     let eq_dir = Vec3::new(eye.x, 0.0, eye.z).normalize_or_zero();
                     if eq_dir.length_squared() > 0.5 {
                         if let Some(ep) = project_visible(eq_dir * 1.01) {
@@ -1459,7 +1803,7 @@ impl PlanetariaApp {
                     }
                 }
 
-                // 4. On-Globe Distance Measurement Arc & Floating Pill Badge
+                // 6. On-Globe Distance Measurement Arc + Interactive Reset Pill
                 if let Some(a) = self.measure_a {
                     let va = Vec3::new(a.x as f32, a.y as f32, a.z as f32);
                     if let Some(pa) = project_visible(va * 1.01) {
@@ -1490,40 +1834,47 @@ impl PlanetariaApp {
                             painter.circle_stroke(pb, 6.5, egui::Stroke::new(1.5_f32, BG_SPACE));
                         }
 
-                        // Floating label directly on the globe at arc midpoint
                         let mid = a.lerp(b, 0.5).normalize();
                         let vmid = Vec3::new(mid.x as f32, mid.y as f32, mid.z as f32) * 1.015;
                         if let Some(pm) = project_visible(vmid) {
-                            let km = great_circle_distance_km(a, b, active.world.config.radius_km);
-                            let label = format!("📏  {:.1} km", km);
-                            let galley = painter.layout_no_wrap(
-                                label,
-                                egui::FontId::proportional(13.0),
-                                TEXT_LIGHT,
-                            );
-                            let pill_rect = egui::Rect::from_center_size(
-                                pm + egui::vec2(0.0, -18.0),
-                                galley.size() + egui::vec2(18.0, 10.0),
-                            );
-                            painter.rect_filled(pill_rect, 10.0, BG_SEARCH);
-                            painter.rect_stroke(
-                                pill_rect,
-                                10.0,
-                                egui::Stroke::new(1.2_f32, GOLD_ACCENT),
-                            );
-                            painter.galley(
-                                pill_rect.min + egui::vec2(9.0, 5.0),
-                                galley,
-                                TEXT_LIGHT,
-                            );
+                            let km =
+                                great_circle_distance_km(a, b, active.world.config.radius_km);
+                            let area_id = egui::Id::new("on_globe_measure_pill");
+                            egui::Area::new(area_id)
+                                .fixed_pos(pm + egui::vec2(-75.0, -36.0))
+                                .show(ctx, |ui| {
+                                    egui::Frame::none()
+                                        .fill(BG_SEARCH)
+                                        .stroke(egui::Stroke::new(1.2_f32, GOLD_ACCENT))
+                                        .rounding(10.0)
+                                        .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!("📏 {:.1} km", km))
+                                                        .size(13.0)
+                                                        .strong()
+                                                        .color(TEXT_LIGHT),
+                                                );
+                                                if ui
+                                                    .small_button("✕")
+                                                    .on_hover_text("Clear measurement (Esc)")
+                                                    .clicked()
+                                                {
+                                                    self.measure_a = None;
+                                                    self.measure_b = None;
+                                                }
+                                            });
+                                        });
+                                });
                         }
                     }
                 }
 
-                // 5. Bottom Google Earth-style Telemetry + Tile Streaming Stats
+                // 7. Bottom Telemetry + Tile Streaming Stats
                 if let Some(active) = &self.active {
                     let cam_alt_km =
-                        (self.zoom - 1.0).max(0.02) as f64 * active.world.config.radius_km;
+                        (self.zoom - 1.0).max(0.004) as f64 * active.world.config.radius_km;
                     let stream_str = if let Some(s) = stream_stats {
                         format!(
                             "LOD 0..{}  •  {} tiles ({})  |  ",

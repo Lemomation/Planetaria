@@ -17,6 +17,8 @@ pub struct WorldSummary {
     pub mean_density_g_cm3: f64,
     pub plate_count: usize,
     pub water_coverage_target: f64,
+    #[serde(default)]
+    pub notes: String,
     pub file_size_bytes: u64,
     pub modified_unix_secs: u64,
 }
@@ -83,6 +85,7 @@ pub fn save_world(existing_id: Option<&str>, world: &TectonicWorld) -> Result<Wo
         mean_density_g_cm3: world.differentiation.mean_density_g_cm3,
         plate_count: world.plates.len(),
         water_coverage_target: world.config.water_coverage_target,
+        notes: world.config.notes.clone(),
         file_size_bytes: encoded.len() as u64,
         modified_unix_secs: now,
     };

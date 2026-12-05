@@ -63,7 +63,7 @@ pub fn parent_tile(id: TileId) -> Option<TileId> {
     }
 }
 
-/// Hierarchical spherical quadtree tile streamer with background generation and LRU eviction.
+/// Hierarchical spherical quadtree tile streamer (`LOD 0..10`) with async generation and LRU eviction.
 pub struct TileStreamer {
     world: Arc<TectonicWorld>,
     color_mode: TileColorMode,
@@ -93,10 +93,9 @@ impl TileStreamer {
             tick: 0,
             max_cache_bytes: max_cache_bytes.max(4 * 1024 * 1024),
             total_cached_bytes: 0,
-            max_lod: 6,
+            max_lod: 10,
             last_stats: StreamingStats::default(),
         };
-        // Pre-populate LOD 0 root tiles synchronously so the globe renders immediately on frame 1.
         for face in CubeFace::ALL {
             let id = TileId {
                 face,
@@ -115,7 +114,6 @@ impl TileStreamer {
         self.color_mode = color_mode;
         self.generation += 1;
         self.pending.clear();
-        // Refresh LOD 0 roots immediately so coarse globe updates instantaneously on brush strokes.
         for face in CubeFace::ALL {
             let id = TileId {
                 face,
@@ -139,12 +137,7 @@ impl TileStreamer {
         self.last_stats
     }
 
-    /// Drains completed async tile builds, updates LRU cache, selects visible LOD leaves,
-    /// and returns `(resolved_tile_payload, uv_subrect_in_payload)` for every visible leaf.
-    pub fn frame_step(
-        &mut self,
-        cam_pos: DVec3,
-    ) -> Vec<(TileId, Arc<TilePayload>, [f32; 4])> {
+    pub fn frame_step(&mut self, cam_pos: DVec3) -> Vec<(TileId, Arc<TilePayload>, [f32; 4])> {
         self.tick += 1;
 
         while let Ok(tile) = self.rx.try_recv() {
@@ -174,10 +167,10 @@ impl TileStreamer {
             }
         }
 
-        // Dispatch up to 12 background tile builds per frame, coarsest-first.
+        // Prioritize coarsest & closest tiles first
         to_request.sort_by_key(|id| id.lod);
-        for id in to_request.into_iter().take(12) {
-            if self.pending.len() >= 24 {
+        for id in to_request.into_iter().take(16) {
+            if self.pending.len() >= 32 {
                 break;
             }
             self.pending.insert(id);
@@ -208,7 +201,8 @@ impl TileStreamer {
         let id = payload.id;
         let new_bytes = payload.byte_size;
         if let Some(old) = self.cache.remove(&id) {
-            self.total_cached_bytes = self.total_cached_bytes.saturating_sub(old.payload.byte_size);
+            self.total_cached_bytes =
+                self.total_cached_bytes.saturating_sub(old.payload.byte_size);
         }
         self.total_cached_bytes += new_bytes;
         self.cache.insert(
@@ -227,7 +221,7 @@ impl TileStreamer {
         let mut evict_candidates: Vec<(TileId, u64)> = self
             .cache
             .iter()
-            .filter(|(id, _)| id.lod > 0) // Always retain the 6 LOD 0 fallback tiles
+            .filter(|(id, _)| id.lod > 0)
             .map(|(id, c)| (*id, c.last_used_tick))
             .collect();
         evict_candidates.sort_by_key(|&(_, t)| t);
@@ -237,8 +231,9 @@ impl TileStreamer {
                 break;
             }
             if let Some(removed) = self.cache.remove(&id) {
-                self.total_cached_bytes =
-                    self.total_cached_bytes.saturating_sub(removed.payload.byte_size);
+                self.total_cached_bytes = self
+                    .total_cached_bytes
+                    .saturating_sub(removed.payload.byte_size);
             }
         }
     }
@@ -248,7 +243,6 @@ impl TileStreamer {
         while let Some(id) = cur {
             if let Some(entry) = self.cache.get_mut(&id) {
                 entry.last_used_tick = self.tick;
-                // Compute sub-UV rectangle of `leaf` inside ancestor `id`
                 let diff = leaf.lod - id.lod;
                 let scale = 1.0 / ((1u32 << diff) as f32);
                 let mask = (1u32 << diff) - 1;
@@ -286,16 +280,14 @@ impl TileStreamer {
         let corner = face_uv_to_sphere(id.face, u0, v0);
         let tile_radius = (corner - center).length();
 
-        // Horizon cull: if the farthest visible rim of the tile faces away from camera, skip.
         let cam_dir = cam_pos.normalize();
-        let cam_dist = cam_pos.length().max(1.01);
-        let horizon_cos = (1.0 / cam_dist) - 0.12 - tile_radius;
+        let cam_dist = cam_pos.length().max(1.001);
+        let horizon_cos = (1.0 / cam_dist) - 0.10 - tile_radius;
         if center.dot(cam_dir) < horizon_cos && id.lod > 0 {
             return;
         }
 
-        // Split metric based on projected chord / distance to surface tile
-        let dist = (cam_pos - center).length().max(0.02);
+        let dist = (cam_pos - center).length().max(0.002);
         let chord = 1.45 / ((1u32 << id.lod) as f64);
         let should_split = id.lod < self.max_lod && (chord / dist) > 0.36;
 
@@ -323,8 +315,8 @@ impl TileStreamer {
     }
 }
 
-/// Synthesizes a high-resolution tile texture & elevation mesh by blending the macro
-/// `TectonicWorld` field with deterministic multi-octave micro-detail.
+/// Synthesizes a coastline-stable tile texture & elevation grid by preserving macro coastlines
+/// across LOD transitions while layering fine inland/ridge detail at higher zoom.
 pub fn synthesize_tile(
     world: &TectonicWorld,
     id: TileId,
@@ -347,16 +339,28 @@ pub fn synthesize_tile(
             let (base_elev, stress, water_flow) = world.sample_bicubic_or_smooth(dir);
             let cell = world.sample(dir);
 
-            // Progressive micro-detail: smooth macro terrain + crisp high-frequency geology at close zoom
+            // Coastline-stable micro-detail: fades smoothly toward 0 right at the shoreline (`base_elev == 0`)
+            // and never flips the sign of `base_elev`, eliminating coastline shifting when zooming in!
             let elev_km = if is_fluid {
                 base_elev
             } else {
-                let micro_mask = (base_elev.abs() * 0.45 + 0.25).min(1.0) as f64;
-                let detail = fbm_3d(dir * 26.0, seed + 401, 4) * 0.42
-                    + (ridged_fbm_3d(dir * 48.0, seed + 809, 3) - 0.35)
-                        * 0.55
-                        * stress.max(0.0) as f64;
-                base_elev + (detail * micro_mask) as f32
+                let coast_damp = (base_elev.abs() / 0.40).clamp(0.0, 1.0) as f64;
+                let detail = fbm_3d(dir * 24.0, seed + 401, 3) * 0.26
+                    + (ridged_fbm_3d(dir * 54.0, seed + 809, 3) - 0.35)
+                        * 0.45
+                        * stress.max(0.0) as f64
+                    + if id.lod >= 3 {
+                        fbm_3d(dir * 140.0, seed + 1201, 3) * 0.08
+                    } else {
+                        0.0
+                    };
+                let mut e = base_elev + (detail * coast_damp) as f32;
+                if base_elev >= 0.0 && e < 0.0 {
+                    e = 0.005;
+                } else if base_elev < 0.0 && e >= 0.0 {
+                    e = -0.005;
+                }
+                e
             };
 
             let rgb = match mode {
@@ -378,7 +382,6 @@ pub fn synthesize_tile(
         }
     }
 
-    // Mesh vertex elevations for 3D terrain relief
     let mut elevations_km = Vec::with_capacity(TILE_MESH_GRID * TILE_MESH_GRID);
     for gy in 0..TILE_MESH_GRID {
         let tv = gy as f64 / (TILE_MESH_GRID - 1) as f64;

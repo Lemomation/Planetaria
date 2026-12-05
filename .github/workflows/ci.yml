@@ -7,6 +7,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -57,3 +60,16 @@ jobs:
             dist/Planetaria.exe
             dist/Planetaria-Setup.exe
           retention-days: 14
+      - name: Publish GitHub Release for In-App Updater
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $tag = "v$ver"
+          if (gh release view $tag 2>$null) {
+            gh release upload $tag dist/Planetaria-Setup.exe dist/Planetaria.exe --clobber
+          } else {
+            gh release create $tag dist/Planetaria-Setup.exe dist/Planetaria.exe --title "Planetaria $tag" --notes "Automated release $tag for Planetaria in-app updater."
+          }

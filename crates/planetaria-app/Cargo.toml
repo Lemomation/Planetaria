@@ -9,6 +9,8 @@ license.workspace = true
 eframe.workspace = true
 glam.workspace = true
 bytemuck.workspace = true
+serde.workspace = true
+ureq.workspace = true
 planetaria-core = { path = "../planetaria-core" }
 planetaria-tectonics = { path = "../planetaria-tectonics" }
 planetaria-streaming = { path = "../planetaria-streaming" }

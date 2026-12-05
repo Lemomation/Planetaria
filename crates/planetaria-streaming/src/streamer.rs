@@ -137,7 +137,11 @@ impl TileStreamer {
         self.last_stats
     }
 
-    pub fn frame_step(&mut self, cam_pos: DVec3) -> Vec<(TileId, Arc<TilePayload>, [f32; 4])> {
+    pub fn frame_step(
+        &mut self,
+        cam_pos: DVec3,
+        fov_scale: f64,
+    ) -> Vec<(TileId, Arc<TilePayload>, [f32; 4])> {
         self.tick += 1;
 
         while let Ok(tile) = self.rx.try_recv() {
@@ -147,7 +151,7 @@ impl TileStreamer {
             }
         }
 
-        let leaves = self.select_leaves(cam_pos);
+        let leaves = self.select_leaves(cam_pos, fov_scale);
         let mut max_active_lod = 0u8;
         let mut to_request = Vec::new();
         let mut render_list = Vec::with_capacity(leaves.len());
@@ -255,7 +259,7 @@ impl TileStreamer {
         None
     }
 
-    fn select_leaves(&self, cam_pos: DVec3) -> Vec<TileId> {
+    fn select_leaves(&self, cam_pos: DVec3, fov_scale: f64) -> Vec<TileId> {
         let mut leaves = Vec::new();
         for face in CubeFace::ALL {
             self.visit_quadtree(
@@ -266,32 +270,39 @@ impl TileStreamer {
                     y: 0,
                 },
                 cam_pos,
+                fov_scale,
                 &mut leaves,
             );
         }
         leaves
     }
 
-    fn visit_quadtree(&self, id: TileId, cam_pos: DVec3, out: &mut Vec<TileId>) {
+    fn visit_quadtree(
+        &self,
+        id: TileId,
+        cam_pos: DVec3,
+        fov_scale: f64,
+        out: &mut Vec<TileId>,
+    ) {
         let (u0, u1, v0, v1) = tile_uv_bounds(id);
         let uc = 0.5 * (u0 + u1);
         let vc = 0.5 * (v0 + v1);
         let center = face_uv_to_sphere(id.face, uc, vc);
         let corner = face_uv_to_sphere(id.face, u0, v0);
 
-        // Exact spherical horizon culling: compare angular distance from camera ray vs horizon + tile angular radius
+        // Safe spherical horizon culling with generous margin so visible tiles never pop out as black holes
         let cam_dir = cam_pos.normalize();
-        let cam_dist = cam_pos.length().max(1.005);
+        let cam_dist = cam_pos.length().max(1.02);
         let horizon_angle = (1.0 / cam_dist).clamp(-1.0, 1.0).acos();
         let tile_ang = center.dot(corner).clamp(-1.0, 1.0).acos();
         let center_ang = center.dot(cam_dir).clamp(-1.0, 1.0).acos();
-        if id.lod > 0 && center_ang > horizon_angle + tile_ang + 0.18 {
+        if id.lod > 1 && center_ang > horizon_angle + tile_ang + 0.45 {
             return;
         }
 
-        let dist = (cam_pos - center).length().max(0.005);
+        let dist = (cam_pos - center).length().max(0.01);
         let chord = 1.45 / ((1u32 << id.lod) as f64);
-        let should_split = id.lod < self.max_lod && (chord / dist) > 0.38;
+        let should_split = id.lod < self.max_lod && ((chord * fov_scale) / dist) > 0.38;
 
         if should_split {
             let next_lod = id.lod + 1;
@@ -307,6 +318,7 @@ impl TileStreamer {
                             y: by + dy,
                         },
                         cam_pos,
+                        fov_scale,
                         out,
                     );
                 }
@@ -476,7 +488,7 @@ mod tests {
     fn streamer_respects_cache_budget_and_loads_leaves() {
         let world = Arc::new(TectonicWorld::generate(PlanetConfig::default(), 24));
         let mut streamer = TileStreamer::new(world, 6 * 1024 * 1024);
-        let leaves = streamer.frame_step(DVec3::new(0.0, 0.0, 1.35));
+        let leaves = streamer.frame_step(DVec3::new(0.0, 0.0, 1.35), 1.0);
         assert!(!leaves.is_empty());
         let stats = streamer.stats();
         assert!(stats.cached_bytes <= 6 * 1024 * 1024);

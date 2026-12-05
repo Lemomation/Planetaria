@@ -64,31 +64,31 @@ impl EditorTool {
         EditorTool::Measure,
     ];
 
-    fn label(self) -> &'static str {
+    fn short_label(self) -> &'static str {
         match self {
-            EditorTool::Orbit => "Orbit / Inspect (V)",
-            EditorTool::Raise => "Raise Terrain (R)",
-            EditorTool::Lower => "Lower Terrain (L)",
-            EditorTool::MountainRange => "Mountain Ranges (M)",
+            EditorTool::Orbit => "Orbit (V)",
+            EditorTool::Raise => "Raise (R)",
+            EditorTool::Lower => "Lower (L)",
+            EditorTool::MountainRange => "Mountains (M)",
             EditorTool::Smooth => "Smooth (S)",
             EditorTool::Flatten => "Flatten (F)",
-            EditorTool::River => "River / Lake (W)",
-            EditorTool::RefineSector => "Refine Region (D)",
-            EditorTool::Measure => "Measure Distance (U)",
+            EditorTool::River => "River (W)",
+            EditorTool::RefineSector => "Refine Tile (D)",
+            EditorTool::Measure => "Measure (U)",
         }
     }
 
-    fn short_icon(self) -> &'static str {
+    fn full_title(self) -> &'static str {
         match self {
-            EditorTool::Orbit => "✋",
-            EditorTool::Raise => "▲",
-            EditorTool::Lower => "▼",
-            EditorTool::MountainRange => "⛰",
-            EditorTool::Smooth => "〰",
-            EditorTool::Flatten => "▬",
-            EditorTool::River => "🌊",
-            EditorTool::RefineSector => "⊞",
-            EditorTool::Measure => "📏",
+            EditorTool::Orbit => "Orbit / Inspect",
+            EditorTool::Raise => "Raise Terrain",
+            EditorTool::Lower => "Lower Terrain",
+            EditorTool::MountainRange => "Mountain Ranges",
+            EditorTool::Smooth => "Smooth Terrain",
+            EditorTool::Flatten => "Flatten Terrain",
+            EditorTool::River => "River & Basin Lake",
+            EditorTool::RefineSector => "Refine Region Tile",
+            EditorTool::Measure => "Measure Distance",
         }
     }
 
@@ -101,6 +101,129 @@ impl EditorTool {
                 | EditorTool::Smooth
                 | EditorTool::Flatten
         )
+    }
+}
+
+/// Draws crisp custom vector icons via `egui::Painter` so no missing-glyph boxes ever appear.
+fn draw_tool_icon(painter: &egui::Painter, rect: egui::Rect, tool: EditorTool, color: egui::Color32) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.34;
+    let stroke = egui::Stroke::new(1.7_f32, color);
+
+    match tool {
+        EditorTool::Orbit => {
+            painter.circle_stroke(c, r, stroke);
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    egui::pos2(c.x - r, c.y),
+                    egui::pos2(c.x, c.y - r * 0.45),
+                    egui::pos2(c.x + r, c.y),
+                    egui::pos2(c.x, c.y + r * 0.45),
+                ],
+                egui::Stroke::new(1.1_f32, color),
+            ));
+        }
+        EditorTool::Raise => {
+            painter.line_segment([egui::pos2(c.x, c.y + r), egui::pos2(c.x, c.y - r)], stroke);
+            painter.line_segment(
+                [egui::pos2(c.x - r * 0.65, c.y - r * 0.2), egui::pos2(c.x, c.y - r)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x + r * 0.65, c.y - r * 0.2), egui::pos2(c.x, c.y - r)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x - r * 0.8, c.y + r), egui::pos2(c.x + r * 0.8, c.y + r)],
+                stroke,
+            );
+        }
+        EditorTool::Lower => {
+            painter.line_segment([egui::pos2(c.x, c.y - r), egui::pos2(c.x, c.y + r)], stroke);
+            painter.line_segment(
+                [egui::pos2(c.x - r * 0.65, c.y + r * 0.2), egui::pos2(c.x, c.y + r)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x + r * 0.65, c.y + r * 0.2), egui::pos2(c.x, c.y + r)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x - r * 0.8, c.y - r), egui::pos2(c.x + r * 0.8, c.y - r)],
+                stroke,
+            );
+        }
+        EditorTool::MountainRange => {
+            painter.line_segment(
+                [egui::pos2(c.x - r, c.y + r * 0.7), egui::pos2(c.x - r * 0.25, c.y - r * 0.8)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x - r * 0.25, c.y - r * 0.8), egui::pos2(c.x + r * 0.2, c.y + r * 0.1)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x + r * 0.05, c.y + r * 0.25), egui::pos2(c.x + r * 0.45, c.y - r * 0.5)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x + r * 0.45, c.y - r * 0.5), egui::pos2(c.x + r, c.y + r * 0.7)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x - r, c.y + r * 0.7), egui::pos2(c.x + r, c.y + r * 0.7)],
+                stroke,
+            );
+        }
+        EditorTool::Smooth => {
+            let pts: Vec<egui::Pos2> = (0..=10)
+                .map(|i| {
+                    let t = i as f32 / 10.0;
+                    let x = c.x - r + t * 2.0 * r;
+                    let y = c.y + (t * std::f32::consts::TAU).sin() * (r * 0.45);
+                    egui::pos2(x, y)
+                })
+                .collect();
+            painter.add(egui::Shape::line(pts, stroke));
+        }
+        EditorTool::Flatten => {
+            painter.line_segment(
+                [egui::pos2(c.x - r, c.y), egui::pos2(c.x + r, c.y)],
+                egui::Stroke::new(2.2_f32, color),
+            );
+            painter.line_segment(
+                [egui::pos2(c.x, c.y - r * 0.85), egui::pos2(c.x, c.y - r * 0.25)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x, c.y + r * 0.85), egui::pos2(c.x, c.y + r * 0.25)],
+                stroke,
+            );
+        }
+        EditorTool::River => {
+            let pts: Vec<egui::Pos2> = (0..=12)
+                .map(|i| {
+                    let t = i as f32 / 12.0;
+                    let y = c.y - r + t * 2.0 * r;
+                    let x = c.x + (t * std::f32::consts::PI * 2.0).sin() * (r * 0.5);
+                    egui::pos2(x, y)
+                })
+                .collect();
+            painter.add(egui::Shape::line(pts, egui::Stroke::new(2.0_f32, TEAL_BORDER)));
+        }
+        EditorTool::RefineSector => {
+            let sq = egui::Rect::from_center_size(c, egui::vec2(r * 1.7, r * 1.7));
+            painter.rect_stroke(sq, 1.5, stroke);
+            painter.line_segment([egui::pos2(c.x, sq.top()), egui::pos2(c.x, sq.bottom())], stroke);
+            painter.line_segment([egui::pos2(sq.left(), c.y), egui::pos2(sq.right(), c.y)], stroke);
+        }
+        EditorTool::Measure => {
+            let p1 = egui::pos2(c.x - r * 0.85, c.y + r * 0.65);
+            let p2 = egui::pos2(c.x + r * 0.85, c.y - r * 0.65);
+            painter.line_segment([p1, p2], stroke);
+            painter.circle_filled(p1, 2.8, GOLD_ACCENT);
+            painter.circle_filled(p2, 2.8, GOLD_ACCENT);
+        }
     }
 }
 
@@ -139,15 +262,18 @@ struct PlanetariaApp {
     view_mode: ViewMode,
     tool: EditorTool,
     tools_expanded: bool,
+    inspector_open: bool,
     show_grid: bool,
     brush_radius_deg: f32,
     brush_strength: f32,
     brush_falloff: f32,
+    raise_out_of_sea: bool,
     prev_brush_dir: Option<DVec3>,
     brush_trail: VecDeque<(DVec3, f64)>,
     yaw: f32,
     pitch: f32,
-    zoom: f32,
+    /// Zoom control in `0.02..=5.0`. Physical camera stays >= 1.045; values < 0.18 narrow optical FOV!
+    zoom_level: f32,
     auto_rotate: bool,
     hover_info: Option<(f64, f64, f32, String)>,
     measure_a: Option<DVec3>,
@@ -194,15 +320,17 @@ impl PlanetariaApp {
             view_mode: ViewMode::Terrain,
             tool: EditorTool::Orbit,
             tools_expanded: true,
+            inspector_open: true,
             show_grid: false,
             brush_radius_deg: 4.0,
             brush_strength: 0.55,
             brush_falloff: 1.5,
+            raise_out_of_sea: false,
             prev_brush_dir: None,
             brush_trail: VecDeque::new(),
             yaw: 0.5,
             pitch: 0.25,
-            zoom: 2.75,
+            zoom_level: 1.75,
             auto_rotate: false,
             hover_info: None,
             measure_a: None,
@@ -263,7 +391,7 @@ impl PlanetariaApp {
         self.brush_trail.clear();
         self.yaw = 0.5;
         self.pitch = 0.25;
-        self.zoom = 2.75;
+        self.zoom_level = 1.75;
         self.auto_rotate = false;
         self.screen = AppScreen::Explorer;
     }
@@ -312,12 +440,24 @@ impl PlanetariaApp {
         }
     }
 
-    fn camera_eye(&self) -> Vec3 {
+    /// Physical camera stays safely outside r=1.045 (zero ground clipping);
+    /// zoom_level < 0.18 applies smooth telephoto optical zoom (45° down to 10°).
+    fn camera_params(&self) -> (Vec3, f32, f64) {
+        let phys_dist = (1.0 + self.zoom_level).max(1.045);
+        let fov_deg = if self.zoom_level < 0.18 {
+            45.0 * (self.zoom_level / 0.18).clamp(0.22, 1.0)
+        } else {
+            45.0
+        };
+        let fov_rad = fov_deg.to_radians();
+        let fov_scale = ((45.0_f32.to_radians() * 0.5).tan() / (fov_rad * 0.5).tan()) as f64;
+
         let cy = self.yaw.cos();
         let sy = self.yaw.sin();
         let cp = self.pitch.cos();
         let sp = self.pitch.sin();
-        Vec3::new(cp * sy, sp, cp * cy) * self.zoom
+        let eye = Vec3::new(cp * sy, sp, cp * cy) * phys_dist;
+        (eye, fov_rad, fov_scale)
     }
 
     fn draw_brand_header(&self, ui: &mut egui::Ui) {
@@ -368,7 +508,7 @@ impl PlanetariaApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "🚀 New version {} is available!",
+                                    "New version {} is available!",
                                     version
                                 ))
                                 .strong()
@@ -398,7 +538,7 @@ impl PlanetariaApp {
                     .show(ui, |ui| {
                         ui.label(
                             egui::RichText::new(format!(
-                                "⏳ Downloading Planetaria {} installer... app will restart automatically.",
+                                "Downloading Planetaria {} installer... app will restart automatically.",
                                 version
                             ))
                             .color(TEAL_BORDER),
@@ -456,7 +596,7 @@ impl PlanetariaApp {
                     .show(ui, |ui| {
                         ui.set_width(194.0);
                         ui.label(
-                            egui::RichText::new("🌍  Planet Projects")
+                            egui::RichText::new("Planet Projects")
                                 .size(14.0)
                                 .color(TEXT_LIGHT),
                         );
@@ -474,7 +614,7 @@ impl PlanetariaApp {
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(format!(
-                        "{} worlds  •  {}",
+                        "{} worlds  |  {}",
                         self.saved_worlds.len(),
                         format_bytes(total_bytes)
                     ))
@@ -493,7 +633,7 @@ impl PlanetariaApp {
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new("APP VERSION").size(11.0).color(TEXT_MUTED));
                 ui.label(egui::RichText::new(upd_text).size(12.0).color(TEXT_LIGHT));
-                if ui.small_button("↻ Check Updates").clicked() {
+                if ui.small_button("Check Updates").clicked() {
                     if let Ok(mut g) = self.update_status.lock() {
                         *g = UpdateStatus::Checking;
                     }
@@ -514,12 +654,12 @@ impl PlanetariaApp {
                         .show(ui, |ui| {
                             ui.set_min_width(420.0);
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("🔍").color(TEXT_MUTED));
+                                ui.label(egui::RichText::new("Search:").color(TEXT_MUTED));
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.search_query)
                                         .hint_text("Search Planetaria projects...")
                                         .frame(false)
-                                        .desired_width(370.0),
+                                        .desired_width(350.0),
                                 );
                             });
                         });
@@ -543,7 +683,7 @@ impl PlanetariaApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.button("↻ Refresh").clicked() {
+                                    if ui.button("Refresh").clicked() {
                                         self.refresh_world_list();
                                     }
                                 },
@@ -645,11 +785,11 @@ impl PlanetariaApp {
                                                 .color(TEXT_MUTED),
                                         );
                                         ui.label(format!(
-                                            "{:.0} km  •  {:.2} m/s²",
+                                            "{:.0} km  |  {:.2} m/s^2",
                                             w.radius_km, w.surface_gravity_ms2
                                         ));
                                         ui.label(format!(
-                                            "{} plates  •  {:.0}% water",
+                                            "{} plates  |  {:.0}% water",
                                             w.plate_count,
                                             w.water_coverage_target * 100.0
                                         ));
@@ -665,7 +805,7 @@ impl PlanetariaApp {
                                             open_id = Some(w.id.clone());
                                         }
 
-                                        if ui.button("🗑 Delete").clicked() {
+                                        if ui.button("Delete").clicked() {
                                             delete_id = Some(w.id.clone());
                                         }
                                         ui.end_row();
@@ -699,11 +839,10 @@ impl PlanetariaApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(BG_CHROME).inner_margin(18.0))
             .show(ctx, |ui| {
-                // Full-width Top Header
                 ui.horizontal(|ui| {
                     if ui
                         .add(
-                            egui::Button::new("← Back to Main Menu")
+                            egui::Button::new("< Back to Main Menu")
                                 .fill(BG_PANEL)
                                 .min_size(egui::vec2(150.0, 34.0))
                                 .rounding(8.0),
@@ -722,7 +861,6 @@ impl PlanetariaApp {
 
                 ui.add_space(14.0);
 
-                // Full-height two-column studio layout
                 let full_size = ui.available_size();
                 egui::Frame::none()
                     .fill(BG_PANEL)
@@ -731,7 +869,6 @@ impl PlanetariaApp {
                     .show(ui, |ui| {
                         ui.set_min_size(full_size - egui::vec2(48.0, 48.0));
 
-                        // Stylized larger sliders for the creation studio
                         let prev_spacing = ui.style().spacing.clone();
                         let prev_visuals = ui.style().visuals.clone();
                         let col_w = (full_size.x - 72.0) * 0.5;
@@ -743,7 +880,6 @@ impl PlanetariaApp {
                         ui.style_mut().visuals.widgets.active.bg_fill = TEAL_BORDER;
 
                         ui.columns(2, |cols| {
-                            // LEFT COLUMN: Stylized Sliders + World Notes
                             cols[0].label(
                                 egui::RichText::new("PLANETARY FORMATION PARAMETERS")
                                     .size(13.0)
@@ -780,7 +916,16 @@ impl PlanetariaApp {
                                                 let name = self.draft_config.name.clone();
                                                 let notes = self.draft_config.notes.clone();
                                                 self.draft_config = PlanetConfig::preset(arch, seed);
-                                                if !name.trim().is_empty() && name != "Terra Nova" {
+                                                let is_default_name = matches!(
+                                                    name.as_str(),
+                                                    "" | "Terra Nova"
+                                                        | "Kepler Prime"
+                                                        | "Ares Minor"
+                                                        | "Pelagia"
+                                                        | "Cryos"
+                                                        | "Aurelia Major"
+                                                );
+                                                if !is_default_name {
                                                     self.draft_config.name = name;
                                                 }
                                                 self.draft_config.notes = notes;
@@ -788,6 +933,16 @@ impl PlanetariaApp {
                                         }
                                     });
                             });
+
+                            if self.draft_config.archetype == PlanetArchetype::OceanWorld {
+                                cols[0].label(
+                                    egui::RichText::new(
+                                        "Pure Ocean World: 100% water (0% land) so you can sculpt continents freely.",
+                                    )
+                                    .size(12.0)
+                                    .color(TEAL_BORDER),
+                                );
+                            }
 
                             cols[0].add_space(6.0);
                             cols[0].add(
@@ -834,7 +989,7 @@ impl PlanetariaApp {
                             cols[0].horizontal(|ui| {
                                 ui.label(egui::RichText::new("World Seed:").size(14.0));
                                 ui.add(egui::DragValue::new(&mut self.draft_config.seed));
-                                if ui.button("🎲 Randomize").clicked() {
+                                if ui.button("Randomize").clicked() {
                                     self.draft_config.seed =
                                         self.draft_config.seed.wrapping_add(137);
                                 }
@@ -868,7 +1023,6 @@ impl PlanetariaApp {
                             );
                             cols[1].add_space(8.0);
 
-                            // Interactive Cross-Section Diagram
                             let (diag_rect, _) = cols[1].allocate_exact_size(
                                 egui::vec2(cols[1].available_width(), 280.0),
                                 egui::Sense::hover(),
@@ -881,7 +1035,6 @@ impl PlanetariaApp {
                                 / self.draft_config.radius_km.max(1.0))
                             .clamp(0.15, 0.85) as f32;
 
-                            // Atmosphere halo
                             let atmo_col = match self.draft_config.archetype {
                                 PlanetArchetype::SubEarth => {
                                     egui::Color32::from_rgba_unmultiplied(210, 110, 60, 75)
@@ -892,15 +1045,12 @@ impl PlanetariaApp {
                                 _ => egui::Color32::from_rgba_unmultiplied(70, 155, 235, 80),
                             };
                             dp.circle_filled(center, outer_r + 7.0, atmo_col);
-                            // Crust / Surface shell
                             dp.circle_filled(center, outer_r, TEAL_FILL);
-                            // Silicate Mantle
                             dp.circle_filled(
                                 center,
                                 outer_r * 0.94,
                                 egui::Color32::from_rgb(156, 62, 34),
                             );
-                            // Liquid Outer Core
                             dp.circle_filled(
                                 center,
                                 outer_r * core_ratio,
@@ -910,16 +1060,14 @@ impl PlanetariaApp {
                                     egui::Color32::from_rgb(130, 115, 105)
                                 },
                             );
-                            // Solid Inner Core
                             dp.circle_filled(
                                 center,
                                 outer_r * core_ratio * 0.48,
                                 egui::Color32::from_rgb(252, 224, 142),
                             );
 
-                            // Legend beside cross-section
                             let lx = center.x + outer_r + 24.0;
-                            let mut ly = diag_rect.top() + 34.0;
+                            let mut ly = diag_rect.top() + 56.0;
                             for (col, txt) in [
                                 (egui::Color32::from_rgb(252, 224, 142), "Solid Inner Core"),
                                 (egui::Color32::from_rgb(235, 145, 45), "Liquid Outer Core"),
@@ -934,7 +1082,7 @@ impl PlanetariaApp {
                                     egui::FontId::proportional(13.0),
                                     TEXT_LIGHT,
                                 );
-                                ly += 32.0;
+                                ly += 36.0;
                             }
 
                             cols[1].add_space(12.0);
@@ -945,16 +1093,16 @@ impl PlanetariaApp {
                                 .show(&mut cols[1], |ui| {
                                     ui.set_min_width(ui.available_width());
                                     ui.label(format!(
-                                        "Surface Gravity:  {:.2} m/s²  ({:.2} g)",
+                                        "Surface Gravity:  {:.2} m/s^2  ({:.2} g)",
                                         preview.surface_gravity_ms2,
                                         preview.surface_gravity_ms2 / 9.81
                                     ));
                                     ui.label(format!(
-                                        "Mean Density:  {:.2} g/cm³   •   Escape Vel: {:.2} km/s",
+                                        "Mean Density:  {:.2} g/cm^3   |   Escape Vel: {:.2} km/s",
                                         preview.mean_density_g_cm3, preview.escape_velocity_kms
                                     ));
                                     ui.label(format!(
-                                        "Metallic Core:  {:.0} km   •   Mantle: {:.0} km",
+                                        "Metallic Core:  {:.0} km   |   Mantle: {:.0} km",
                                         preview.core_radius_km, preview.mantle_thickness_km
                                     ));
                                     ui.label(format!(
@@ -962,7 +1110,7 @@ impl PlanetariaApp {
                                         preview.tectonic_regime.label()
                                     ));
                                     ui.label(format!(
-                                        "Magnetosphere:  {}   •   Max Relief: ±{:.1} km",
+                                        "Magnetosphere:  {}   |   Max Relief: +/-{:.1} km",
                                         if preview.has_magnetosphere {
                                             "Active Dynamo"
                                         } else {
@@ -974,7 +1122,7 @@ impl PlanetariaApp {
 
                             cols[1].add_space(18.0);
                             let go_btn = egui::Button::new(
-                                egui::RichText::new("🚀  Run Planetary Formation Simulation")
+                                egui::RichText::new("Run Planetary Formation Simulation")
                                     .size(17.0)
                                     .color(TEXT_LIGHT),
                             )
@@ -1049,36 +1197,39 @@ impl PlanetariaApp {
             return;
         }
 
-        // Keyboard shortcuts
-        ctx.input(|i| {
-            if i.modifiers.ctrl {
-                return;
-            }
-            if i.key_pressed(egui::Key::V) || i.key_pressed(egui::Key::H) {
-                self.tool = EditorTool::Orbit;
-            } else if i.key_pressed(egui::Key::R) {
-                self.tool = EditorTool::Raise;
-            } else if i.key_pressed(egui::Key::L) {
-                self.tool = EditorTool::Lower;
-            } else if i.key_pressed(egui::Key::M) {
-                self.tool = EditorTool::MountainRange;
-            } else if i.key_pressed(egui::Key::S) {
-                self.tool = EditorTool::Smooth;
-            } else if i.key_pressed(egui::Key::F) {
-                self.tool = EditorTool::Flatten;
-            } else if i.key_pressed(egui::Key::W) {
-                self.tool = EditorTool::River;
-            } else if i.key_pressed(egui::Key::D) {
-                self.tool = EditorTool::RefineSector;
-            } else if i.key_pressed(egui::Key::U) {
-                self.tool = EditorTool::Measure;
-            } else if i.key_pressed(egui::Key::G) {
-                self.show_grid = !self.show_grid;
-            } else if i.key_pressed(egui::Key::Escape) && self.tool == EditorTool::Measure {
-                self.measure_a = None;
-                self.measure_b = None;
-            }
-        });
+        // Keyboard shortcuts (only when no text field is focused)
+        let wants_kb = ctx.wants_keyboard_input();
+        if !wants_kb {
+            ctx.input(|i| {
+                if i.modifiers.ctrl {
+                    return;
+                }
+                if i.key_pressed(egui::Key::V) || i.key_pressed(egui::Key::H) {
+                    self.tool = EditorTool::Orbit;
+                } else if i.key_pressed(egui::Key::R) {
+                    self.tool = EditorTool::Raise;
+                } else if i.key_pressed(egui::Key::L) {
+                    self.tool = EditorTool::Lower;
+                } else if i.key_pressed(egui::Key::M) {
+                    self.tool = EditorTool::MountainRange;
+                } else if i.key_pressed(egui::Key::S) {
+                    self.tool = EditorTool::Smooth;
+                } else if i.key_pressed(egui::Key::F) {
+                    self.tool = EditorTool::Flatten;
+                } else if i.key_pressed(egui::Key::W) {
+                    self.tool = EditorTool::River;
+                } else if i.key_pressed(egui::Key::D) {
+                    self.tool = EditorTool::RefineSector;
+                } else if i.key_pressed(egui::Key::U) {
+                    self.tool = EditorTool::Measure;
+                } else if i.key_pressed(egui::Key::G) {
+                    self.show_grid = !self.show_grid;
+                } else if i.key_pressed(egui::Key::Escape) && self.tool == EditorTool::Measure {
+                    self.measure_a = None;
+                    self.measure_b = None;
+                }
+            });
+        }
 
         let undo_pressed = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z));
         let redo_pressed = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Y));
@@ -1111,7 +1262,7 @@ impl PlanetariaApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if ui
-                        .add(egui::Button::new("← Planets").fill(BG_PANEL).rounding(8.0))
+                        .add(egui::Button::new("< Planets").fill(BG_PANEL).rounding(8.0))
                         .clicked()
                     {
                         go_back = true;
@@ -1119,15 +1270,11 @@ impl PlanetariaApp {
 
                     ui.add_space(6.0);
                     let drawer_btn = egui::Button::new(if self.tools_expanded {
-                        "⏴ Tools"
+                        "Tools <"
                     } else {
-                        "⏵ Tools"
+                        "Tools >"
                     })
-                    .fill(if self.tools_expanded {
-                        TEAL_FILL
-                    } else {
-                        BG_PANEL
-                    })
+                    .fill(if self.tools_expanded { TEAL_FILL } else { BG_PANEL })
                     .rounding(8.0);
                     if ui.add(drawer_btn).clicked() {
                         self.tools_expanded = !self.tools_expanded;
@@ -1145,42 +1292,55 @@ impl PlanetariaApp {
                             active.dirty = true;
                         }
                         let badge = if active.dirty {
-                            " • Unsaved"
+                            " * Unsaved"
                         } else {
-                            " • Saved"
+                            " * Saved"
                         };
                         ui.label(egui::RichText::new(badge).size(12.0).color(TEXT_MUTED));
                     }
 
                     ui.add_space(14.0);
-                    if ui.button("💾 Save").clicked() {
+                    if ui.button("Save").clicked() {
                         trigger_save = true;
                     }
-                    if ui.button("↶ Undo").clicked() {
+                    if ui.button("Undo").clicked() {
                         trigger_undo = true;
                     }
-                    if ui.button("↷ Redo").clicked() {
+                    if ui.button("Redo").clicked() {
                         trigger_redo = true;
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let circle_btn =
+                        let insp_btn = egui::Button::new(if self.inspector_open {
+                            "Inspector >"
+                        } else {
+                            "< Inspector"
+                        })
+                        .fill(if self.inspector_open { TEAL_FILL } else { BG_PANEL })
+                        .rounding(8.0);
+                        if ui.add(insp_btn).clicked() {
+                            self.inspector_open = !self.inspector_open;
+                        }
+
+                        let pill_btn =
                             |ui: &mut egui::Ui, label: &str, active_state: bool, tip: &str| {
                                 ui.add(
                                     egui::Button::new(
-                                        egui::RichText::new(label).color(TEXT_LIGHT),
+                                        egui::RichText::new(label)
+                                            .size(12.0)
+                                            .color(TEXT_LIGHT),
                                     )
                                     .fill(if active_state { TEAL_FILL } else { BG_PANEL })
                                     .stroke(egui::Stroke::new(1.5_f32, TEAL_BORDER))
-                                    .rounding(18.0)
-                                    .min_size(egui::vec2(34.0, 34.0)),
+                                    .rounding(14.0)
+                                    .min_size(egui::vec2(54.0, 28.0)),
                                 )
                                 .on_hover_text(tip)
                             };
 
-                        if circle_btn(
+                        if pill_btn(
                             ui,
-                            if self.auto_rotate { "⏸" } else { "▶" },
+                            if self.auto_rotate { "Pause" } else { "Spin" },
                             self.auto_rotate,
                             "Toggle Auto-Rotate",
                         )
@@ -1188,9 +1348,9 @@ impl PlanetariaApp {
                         {
                             self.auto_rotate = !self.auto_rotate;
                         }
-                        if circle_btn(
+                        if pill_btn(
                             ui,
-                            "🌐",
+                            "Grid",
                             self.show_grid,
                             "Toggle Lat/Lon Grid & Poles (G)",
                         )
@@ -1198,22 +1358,17 @@ impl PlanetariaApp {
                         {
                             self.show_grid = !self.show_grid;
                         }
-                        if circle_btn(
+                        if pill_btn(
                             ui,
-                            "🗺",
+                            self.view_mode.label(),
                             true,
-                            &format!("Layer View: {} (click to switch)", self.view_mode.label()),
+                            "Switch Layer View (Terrain / Plates / Stress)",
                         )
                         .clicked()
                         {
                             self.view_mode = self.view_mode.next();
                             rebuild_view = true;
                         }
-                        ui.label(
-                            egui::RichText::new(format!("Layer: {}", self.view_mode.label()))
-                                .size(12.0)
-                                .color(TEXT_LIGHT),
-                        );
                     });
                 });
             });
@@ -1244,148 +1399,202 @@ impl PlanetariaApp {
             return;
         }
 
-        // Collapsible Physical Tools Sidebar
-        let panel_width = if self.tools_expanded { 242.0 } else { 54.0 };
+        // LEFT BAR: Tools Only with Custom Vector Icons
+        let left_width = if self.tools_expanded { 176.0 } else { 54.0 };
         egui::SidePanel::left("explorer_tools_panel")
-            .exact_width(panel_width)
+            .exact_width(left_width)
             .frame(egui::Frame::none().fill(BG_PANEL).inner_margin(8.0))
             .show(ctx, |ui| {
-                if !self.tools_expanded {
-                    ui.vertical_centered(|ui| {
-                        for t in EditorTool::ALL {
-                            let selected = self.tool == t;
-                            let btn = egui::Button::new(
-                                egui::RichText::new(t.short_icon())
-                                    .size(15.0)
-                                    .color(TEXT_LIGHT),
-                            )
-                            .fill(if selected { TEAL_FILL } else { BG_CHROME })
-                            .stroke(if selected {
-                                egui::Stroke::new(1.5_f32, TEAL_BORDER)
-                            } else {
-                                egui::Stroke::NONE
-                            })
-                            .rounding(8.0)
-                            .min_size(egui::vec2(36.0, 32.0));
-                            if ui.add(btn).on_hover_text(t.label()).clicked() {
-                                self.tool = t;
-                            }
-                            ui.add_space(3.0);
-                        }
-                    });
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("PHYSICAL TOOLS")
-                                .size(11.0)
-                                .color(TEXT_MUTED),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("⏴").on_hover_text("Collapse menu").clicked() {
-                                self.tools_expanded = false;
-                            }
-                        });
-                    });
+                if self.tools_expanded {
+                    ui.label(
+                        egui::RichText::new("TOOLS")
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
                     ui.add_space(6.0);
-
-                    for t in EditorTool::ALL {
-                        let selected = self.tool == t;
-                        let btn = egui::Button::new(
-                            egui::RichText::new(t.label()).size(12.5).color(TEXT_LIGHT),
-                        )
-                        .fill(if selected { TEAL_FILL } else { BG_CHROME })
-                        .stroke(if selected {
-                            egui::Stroke::new(1.5_f32, TEAL_BORDER)
-                        } else {
-                            egui::Stroke::NONE
-                        })
-                        .rounding(7.0)
-                        .min_size(egui::vec2(222.0, 28.0));
-
-                        if ui.add(btn).clicked() {
-                            self.tool = t;
-                        }
+                }
+                for t in EditorTool::ALL {
+                    let selected = self.tool == t;
+                    let row_h = 34.0;
+                    let row_w = ui.available_width();
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(row_w, row_h), egui::Sense::click());
+                    let painter = ui.painter_at(rect);
+                    let fill = if selected {
+                        TEAL_FILL
+                    } else if resp.hovered() {
+                        egui::Color32::from_rgb(52, 56, 62)
+                    } else {
+                        BG_CHROME
+                    };
+                    painter.rect_filled(rect, 7.0, fill);
+                    if selected {
+                        painter.rect_stroke(rect, 7.0, egui::Stroke::new(1.5_f32, TEAL_BORDER));
                     }
 
+                    let icon_rect = egui::Rect::from_min_size(
+                        rect.min + egui::vec2(4.0, 2.0),
+                        egui::vec2(30.0, 30.0),
+                    );
+                    draw_tool_icon(&painter, icon_rect, t, TEXT_LIGHT);
+
+                    if self.tools_expanded {
+                        painter.text(
+                            egui::pos2(rect.left() + 40.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            t.short_label(),
+                            egui::FontId::proportional(13.0),
+                            TEXT_LIGHT,
+                        );
+                    }
+                    if resp.on_hover_text(t.short_label()).clicked() {
+                        self.tool = t;
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+
+        // RIGHT BAR: Inspector Menu (Tool Options + Telemetry + Notes)
+        if self.inspector_open {
+            egui::SidePanel::right("explorer_inspector_panel")
+                .exact_width(270.0)
+                .frame(egui::Frame::none().fill(BG_PANEL).inner_margin(12.0))
+                .show(ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new("INSPECTOR")
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ui.heading(
+                        egui::RichText::new(self.tool.full_title())
+                            .size(17.0)
+                            .color(TEAL_BORDER),
+                    );
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
                     if self.tool.is_brush() {
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(6.0);
                         ui.label(
-                            egui::RichText::new("BRUSH SETTINGS")
+                            egui::RichText::new("TOOL OPTIONS")
                                 .size(11.0)
                                 .color(TEXT_MUTED),
                         );
+                        ui.add_space(6.0);
+
+                        if self.tool == EditorTool::Raise {
+                            ui.checkbox(&mut self.raise_out_of_sea, "Raise out of sea")
+                                .on_hover_text(
+                                    "Lifts submerged seafloor strictly to a flat coastal plain (+0.25 km) above sea level.",
+                                );
+                            ui.add_space(6.0);
+                        }
+
                         ui.add(
                             egui::Slider::new(&mut self.brush_radius_deg, 0.15..=20.0)
                                 .logarithmic(true)
-                                .text("Radius (°)"),
+                                .text("Radius (deg)"),
                         );
-                        ui.add(
-                            egui::Slider::new(&mut self.brush_strength, 0.1..=2.0)
-                                .text("Strength"),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut self.brush_falloff, 0.6..=2.5)
-                                .text("Falloff"),
-                        );
-                    } else if self.tool == EditorTool::River {
-                        ui.add_space(10.0);
+
+                        if !(self.tool == EditorTool::Raise && self.raise_out_of_sea) {
+                            ui.add(
+                                egui::Slider::new(&mut self.brush_strength, 0.1..=2.0)
+                                    .text("Strength"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut self.brush_falloff, 0.6..=2.5)
+                                    .text("Falloff"),
+                            );
+                        }
+                    } else if self.tool == EditorTool::Orbit {
                         ui.label(
                             egui::RichText::new(
-                                "Click high land to spawn a spring. Water flows downhill to the sea or a topographic lake.",
+                                "Left-drag or Right-drag to orbit. Scroll wheel zooms smoothly into LOD 0..10.",
                             )
-                            .size(11.5)
+                            .size(12.5)
+                            .color(TEXT_MUTED),
+                        );
+                    } else if self.tool == EditorTool::River {
+                        ui.label(
+                            egui::RichText::new(
+                                "Click high terrain to place a spring. Water flows downhill to the sea or fills a topographic lake.",
+                            )
+                            .size(12.5)
                             .color(TEXT_MUTED),
                         );
                     } else if self.tool == EditorTool::RefineSector {
-                        ui.add_space(10.0);
                         ui.label(
                             egui::RichText::new(
-                                "Click any region on the globe to unlock a 64×64 localized high-detail sector.",
+                                "Click any region on the globe to unlock a 64x64 localized high-detail sector.",
                             )
-                            .size(11.5)
+                            .size(12.5)
                             .color(TEXT_MUTED),
                         );
                     } else if self.tool == EditorTool::Measure {
-                        ui.add_space(10.0);
                         ui.label(
                             egui::RichText::new(
-                                "Click two points on the globe. Distance & Clear button appear directly on the arc (or press Esc).",
+                                "Left-click two points on the globe. Right-click, press Esc, or click X on the globe pill to clear.",
                             )
-                            .size(11.5)
+                            .size(12.5)
                             .color(TEXT_MUTED),
                         );
                     }
 
-                    ui.add_space(12.0);
+                    ui.add_space(14.0);
                     ui.separator();
-                    ui.add_space(6.0);
-                    if let Some(active) = &self.active {
+                    ui.add_space(8.0);
+
+                    if let Some(active) = &mut self.active {
                         let d = &active.world.differentiation;
                         ui.label(
                             egui::RichText::new("PLANET TELEMETRY")
                                 .size(11.0)
                                 .color(TEXT_MUTED),
                         );
+                        ui.add_space(4.0);
                         ui.label(format!("Archetype: {}", active.world.config.archetype.label()));
                         ui.label(format!("Radius: {:.0} km", active.world.config.radius_km));
-                        ui.label(format!("Gravity: {:.2} m/s²", d.surface_gravity_ms2));
-                        ui.label(format!("Density: {:.2} g/cm³", d.mean_density_g_cm3));
+                        ui.label(format!("Gravity: {:.2} m/s^2", d.surface_gravity_ms2));
+                        ui.label(format!("Density: {:.2} g/cm^3", d.mean_density_g_cm3));
+                        ui.label(format!("Regime: {}", d.tectonic_regime.label()));
+                        ui.label(format!("Plates: {}", active.world.plates.len()));
                         ui.label(format!(
                             "Refined Sectors: {}",
                             active.world.local_sectors.len()
                         ));
+
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("WORLD NOTES")
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(4.0);
+                        let w_mut = Arc::make_mut(&mut active.world);
+                        if ui
+                            .add(
+                                egui::TextEdit::multiline(&mut w_mut.config.notes)
+                                    .hint_text("Notes...")
+                                    .desired_rows(5)
+                                    .desired_width(f32::INFINITY),
+                            )
+                            .changed()
+                        {
+                            active.dirty = true;
+                        }
                     }
 
                     if let Some(toast) = &self.status_toast {
                         ui.add_space(10.0);
-                        ui.label(egui::RichText::new(toast).size(11.5).color(TEAL_BORDER));
+                        ui.label(egui::RichText::new(toast).size(12.0).color(TEAL_BORDER));
                     }
-                }
-            });
+                });
+        }
 
-        // Main Space + Starfield + Z-Buffered Streamed Globe Viewport
+        // CENTER: Space + Starfield + Z-Buffered Streamed Globe Viewport
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(BG_SPACE))
             .show(ctx, |ui| {
@@ -1397,9 +1606,9 @@ impl PlanetariaApp {
                 painter.rect_filled(rect, 0.0, BG_SPACE);
 
                 let aspect = (rect.width() / rect.height().max(1.0)).max(0.1);
-                let eye = self.camera_eye();
+                let (eye, fov_rad, fov_scale) = self.camera_params();
                 let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
-                let proj = Mat4::perspective_rh(45.0_f32.to_radians(), aspect, 0.002, 20.0);
+                let proj = Mat4::perspective_rh(fov_rad, aspect, 0.005, 20.0);
                 let mvp = proj * view;
 
                 // 1. Parallax 3D Starfield
@@ -1420,46 +1629,50 @@ impl PlanetariaApp {
                     }
                 }
 
-                // Orbit & Deep Zoom (`1.004` = ~25 km above surface -> triggers LOD 10!)
+                // Orbit & Zoom controls
                 let orbit_drag = response.dragged_by(egui::PointerButton::Secondary)
                     || response.dragged_by(egui::PointerButton::Middle)
                     || (response.dragged_by(egui::PointerButton::Primary)
-                        && matches!(self.tool, EditorTool::Orbit | EditorTool::Measure));
+                        && self.tool == EditorTool::Orbit);
                 if orbit_drag {
                     let delta = response.drag_delta();
-                    let zoom_factor = ((self.zoom - 1.0) * 0.55).clamp(0.015, 1.0);
-                    self.yaw -= delta.x * 0.007 * zoom_factor;
-                    self.pitch = (self.pitch + delta.y * 0.007 * zoom_factor).clamp(-1.48, 1.48);
+                    let orbit_scale = (self.zoom_level * 0.45 / fov_scale as f32).clamp(0.01, 1.0);
+                    self.yaw -= delta.x * 0.007 * orbit_scale;
+                    self.pitch = (self.pitch + delta.y * 0.007 * orbit_scale).clamp(-1.48, 1.48);
                     self.auto_rotate = false;
                 }
 
                 if response.hovered() {
                     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                     if scroll.abs() > 0.1 {
-                        let zoom_step = (self.zoom - 1.0).max(0.015) * 0.003;
-                        self.zoom = (self.zoom - scroll * zoom_step).clamp(1.015, 6.0);
+                        let step = self.zoom_level.max(0.025) * 0.003;
+                        self.zoom_level = (self.zoom_level - scroll * step).clamp(0.025, 5.0);
                     }
                 }
 
-                // Exact analytical perspective raycast (zero matrix-inversion Z ambiguity)
-                let pointer_dir = response.hover_pos().or(response.interact_pointer_pos()).and_then(
-                    |pos| {
-                        let ndc_x = ((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0;
-                        let ndc_y = 1.0 - ((pos.y - rect.top()) / rect.height()) * 2.0;
-                        let forward = (-eye).normalize();
-                        let right = forward.cross(Vec3::Y).normalize();
-                        let up = right.cross(forward).normalize();
-                        let tan_half_fov = (45.0_f32.to_radians() * 0.5).tan();
-                        let ray_dir = (forward
-                            + right * (ndc_x * aspect * tan_half_fov)
-                            + up * (ndc_y * tan_half_fov))
-                            .normalize();
-                        ray_sphere_intersect(
-                            DVec3::new(eye.x as f64, eye.y as f64, eye.z as f64),
-                            DVec3::new(ray_dir.x as f64, ray_dir.y as f64, ray_dir.z as f64),
-                        )
-                    },
-                );
+                // Exact analytical raycast matching active optical FOV & safe camera distance
+                let pointer_pos = ctx
+                    .pointer_latest_pos()
+                    .filter(|p| rect.contains(*p))
+                    .or_else(|| response.hover_pos())
+                    .or_else(|| response.interact_pointer_pos());
+
+                let pointer_dir = pointer_pos.and_then(|pos| {
+                    let ndc_x = ((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0;
+                    let ndc_y = 1.0 - ((pos.y - rect.top()) / rect.height()) * 2.0;
+                    let forward = (-eye).normalize();
+                    let right = forward.cross(Vec3::Y).normalize();
+                    let up = right.cross(forward).normalize();
+                    let tan_half_fov = (fov_rad * 0.5).tan();
+                    let ray_dir = (forward
+                        + right * (ndc_x * aspect * tan_half_fov)
+                        + up * (ndc_y * tan_half_fov))
+                        .normalize();
+                    ray_sphere_intersect(
+                        DVec3::new(eye.x as f64, eye.y as f64, eye.z as f64),
+                        DVec3::new(ray_dir.x as f64, ray_dir.y as f64, ray_dir.z as f64),
+                    )
+                });
 
                 if let (Some(dir), Some(active)) = (pointer_dir, &self.active) {
                     let (lat, lon) = dir_to_lat_lon(dir);
@@ -1502,12 +1715,16 @@ impl PlanetariaApp {
                                 let w = Arc::make_mut(&mut active.world);
                                 match self.tool {
                                     EditorTool::Raise => {
-                                        w.paint_elevation(
-                                            hit,
-                                            rad,
-                                            self.brush_strength,
-                                            self.brush_falloff,
-                                        );
+                                        if self.raise_out_of_sea {
+                                            w.paint_raise_out_of_sea(hit, rad);
+                                        } else {
+                                            w.paint_elevation(
+                                                hit,
+                                                rad,
+                                                self.brush_strength,
+                                                self.brush_falloff,
+                                            );
+                                        }
                                     }
                                     EditorTool::Lower => {
                                         w.paint_elevation(
@@ -1571,7 +1788,7 @@ impl PlanetariaApp {
                             active.dirty = true;
                             world_edited = true;
                             self.status_toast = Some(format!(
-                                "Refined sector {:?} ({}, {}) to 64×64 local detail",
+                                "Refined sector {:?} ({}, {}) to 64x64 local detail",
                                 sid.face, sid.x, sid.y
                             ));
                         }
@@ -1606,7 +1823,7 @@ impl PlanetariaApp {
                     frame.wgpu_render_state(),
                 ) {
                     let cam_d = DVec3::new(eye.x as f64, eye.y as f64, eye.z as f64);
-                    let visible_tiles = active.streamer.frame_step(cam_d);
+                    let visible_tiles = active.streamer.frame_step(cam_d, fov_scale);
                     let stats = active.streamer.stats();
                     stream_stats = Some(stats);
                     if stats.pending_tiles > 0 {
@@ -1635,8 +1852,9 @@ impl PlanetariaApp {
                     );
                 }
 
+                // Exact unit-sphere overlay projection (r = 1.000 -> zero parallax offset at close zoom!)
                 let project_visible = |p: Vec3| -> Option<egui::Pos2> {
-                    if p.dot(eye) <= 1.003 {
+                    if p.dot(eye) <= 1.0 {
                         return None;
                     }
                     let c = mvp * p.extend(1.0);
@@ -1659,7 +1877,7 @@ impl PlanetariaApp {
                             let mut prev: Option<egui::Pos2> = None;
                             for (cu, cv) in corners {
                                 let d = face_uv_to_sphere(sid.face, cu, cv);
-                                let p = Vec3::new(d.x as f32, d.y as f32, d.z as f32) * 1.008;
+                                let p = Vec3::new(d.x as f32, d.y as f32, d.z as f32);
                                 if let Some(sp) = project_visible(p) {
                                     if let Some(pp) = prev {
                                         painter.line_segment(
@@ -1685,7 +1903,7 @@ impl PlanetariaApp {
                             trail_dir.x as f32,
                             trail_dir.y as f32,
                             trail_dir.z as f32,
-                        ) * 1.008;
+                        );
                         if let Some(pt) = project_visible(vt) {
                             painter.circle_filled(
                                 pt,
@@ -1709,7 +1927,7 @@ impl PlanetariaApp {
                             let ang = (k as f64 / 36.0) * std::f64::consts::TAU;
                             let tangent = tu * ang.cos() + tv * ang.sin();
                             let rim = (hit * rad.cos() + tangent * rad.sin()).normalize();
-                            let vr = Vec3::new(rim.x as f32, rim.y as f32, rim.z as f32) * 1.009;
+                            let vr = Vec3::new(rim.x as f32, rim.y as f32, rim.z as f32);
                             if let Some(sp) = project_visible(vr) {
                                 if let Some(pp) = prev {
                                     painter.line_segment(
@@ -1746,7 +1964,7 @@ impl PlanetariaApp {
                                 lat.sin(),
                                 lat.cos() * lon.sin(),
                             );
-                            if let Some(sp) = project_visible(p * 1.006) {
+                            if let Some(sp) = project_visible(p) {
                                 if let Some(pp) = prev {
                                     painter.line_segment([pp, sp], stroke);
                                 }
@@ -1773,7 +1991,7 @@ impl PlanetariaApp {
                                 lat.sin(),
                                 lat.cos() * lon.sin(),
                             );
-                            if let Some(sp) = project_visible(p * 1.006) {
+                            if let Some(sp) = project_visible(p) {
                                 if let Some(pp) = prev {
                                     painter.line_segment([pp, sp], stroke);
                                 }
@@ -1784,33 +2002,33 @@ impl PlanetariaApp {
                         }
                     }
 
-                    if let Some(np) = project_visible(Vec3::Y * 1.01) {
+                    if let Some(np) = project_visible(Vec3::Y) {
                         painter.circle_filled(np, 5.0, GOLD_ACCENT);
                         painter.text(
                             np + egui::vec2(8.0, -4.0),
                             egui::Align2::LEFT_CENTER,
-                            "N  (90°N)",
+                            "N (90N)",
                             egui::FontId::proportional(12.0),
                             GOLD_ACCENT,
                         );
                     }
-                    if let Some(sp) = project_visible(-Vec3::Y * 1.01) {
+                    if let Some(sp) = project_visible(-Vec3::Y) {
                         painter.circle_filled(sp, 5.0, GOLD_ACCENT);
                         painter.text(
                             sp + egui::vec2(8.0, 4.0),
                             egui::Align2::LEFT_CENTER,
-                            "S  (90°S)",
+                            "S (90S)",
                             egui::FontId::proportional(12.0),
                             GOLD_ACCENT,
                         );
                     }
                     let eq_dir = Vec3::new(eye.x, 0.0, eye.z).normalize_or_zero();
                     if eq_dir.length_squared() > 0.5 {
-                        if let Some(ep) = project_visible(eq_dir * 1.01) {
+                        if let Some(ep) = project_visible(eq_dir) {
                             painter.text(
                                 ep + egui::vec2(0.0, -10.0),
                                 egui::Align2::CENTER_BOTTOM,
-                                "EQUATOR  0°",
+                                "EQUATOR 0",
                                 egui::FontId::proportional(11.5),
                                 GOLD_ACCENT,
                             );
@@ -1818,10 +2036,10 @@ impl PlanetariaApp {
                     }
                 }
 
-                // 6. On-Globe Distance Measurement Arc + Interactive Reset Pill
+                // 6. On-Globe Distance Measurement Arc + Exact Surface Pins + Reset Pill
                 if let Some(a) = self.measure_a {
                     let va = Vec3::new(a.x as f32, a.y as f32, a.z as f32);
-                    if let Some(pa) = project_visible(va * 1.01) {
+                    if let Some(pa) = project_visible(va) {
                         painter.circle_filled(pa, 5.0, GOLD_ACCENT);
                         painter.circle_stroke(pa, 6.5, egui::Stroke::new(1.5_f32, BG_SPACE));
                     }
@@ -1831,7 +2049,7 @@ impl PlanetariaApp {
                         for i in 0..=32 {
                             let t = i as f64 / 32.0;
                             let p = a.lerp(b, t).normalize();
-                            let vp = Vec3::new(p.x as f32, p.y as f32, p.z as f32) * 1.01;
+                            let vp = Vec3::new(p.x as f32, p.y as f32, p.z as f32);
                             if let Some(sp) = project_visible(vp) {
                                 if let Some(pp) = prev {
                                     painter.line_segment(
@@ -1844,19 +2062,19 @@ impl PlanetariaApp {
                                 prev = None;
                             }
                         }
-                        if let Some(pb) = project_visible(vb * 1.01) {
+                        if let Some(pb) = project_visible(vb) {
                             painter.circle_filled(pb, 5.0, GOLD_ACCENT);
                             painter.circle_stroke(pb, 6.5, egui::Stroke::new(1.5_f32, BG_SPACE));
                         }
 
                         let mid = a.lerp(b, 0.5).normalize();
-                        let vmid = Vec3::new(mid.x as f32, mid.y as f32, mid.z as f32) * 1.015;
+                        let vmid = Vec3::new(mid.x as f32, mid.y as f32, mid.z as f32);
                         if let Some(pm) = project_visible(vmid) {
                             let km =
                                 great_circle_distance_km(a, b, active.world.config.radius_km);
                             let area_id = egui::Id::new("on_globe_measure_pill");
                             egui::Area::new(area_id)
-                                .fixed_pos(pm + egui::vec2(-75.0, -36.0))
+                                .fixed_pos(pm + egui::vec2(-65.0, -36.0))
                                 .show(ctx, |ui| {
                                     egui::Frame::none()
                                         .fill(BG_SEARCH)
@@ -1866,13 +2084,13 @@ impl PlanetariaApp {
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
                                                 ui.label(
-                                                    egui::RichText::new(format!("📏 {:.1} km", km))
+                                                    egui::RichText::new(format!("{:.1} km", km))
                                                         .size(13.0)
                                                         .strong()
                                                         .color(TEXT_LIGHT),
                                                 );
                                                 if ui
-                                                    .small_button("✕")
+                                                    .small_button("X")
                                                     .on_hover_text("Clear measurement (Esc)")
                                                     .clicked()
                                                 {
@@ -1888,11 +2106,11 @@ impl PlanetariaApp {
 
                 // 7. Bottom Telemetry + Tile Streaming Stats
                 if let Some(active) = &self.active {
-                    let cam_alt_km =
-                        (self.zoom - 1.0).max(0.004) as f64 * active.world.config.radius_km;
+                    let effective_alt_km =
+                        (self.zoom_level as f64) * active.world.config.radius_km;
                     let stream_str = if let Some(s) = stream_stats {
                         format!(
-                            "LOD 0..{}  •  {} tiles ({})  |  ",
+                            "LOD 0..{}  |  {} tiles ({})  |  ",
                             s.max_active_lod,
                             s.cached_tiles,
                             format_bytes(s.cached_bytes as u64)
@@ -1903,13 +2121,13 @@ impl PlanetariaApp {
 
                     let hud_text = if let Some((lat, lon, elev, crust)) = &self.hover_info {
                         format!(
-                            "{}Camera: {:.0} km   |   {:.2}°, {:.2}°   |   Elev: {:.2} km ({})",
-                            stream_str, cam_alt_km, lat, lon, elev, crust
+                            "{}View Alt: {:.0} km   |   {:.2} deg, {:.2} deg   |   Elev: {:.2} km ({})",
+                            stream_str, effective_alt_km, lat, lon, elev, crust
                         )
                     } else {
                         format!(
-                            "{}Camera: {:.0} km   |   Scroll: Zoom  •  Right-drag: Orbit",
-                            stream_str, cam_alt_km
+                            "{}View Alt: {:.0} km   |   Scroll: Zoom  |  Right-drag: Orbit",
+                            stream_str, effective_alt_km
                         )
                     };
                     painter.text(

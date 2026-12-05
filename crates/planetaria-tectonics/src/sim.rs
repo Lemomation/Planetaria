@@ -308,8 +308,10 @@ impl TectonicWorld {
         on_progress(0.84, "Filling ocean basins to target hydrosphere...");
         let mut sorted = elevations.clone();
         sorted.sort_by(|a, b| a.total_cmp(b));
-        let sea_level = if config.water_coverage_target >= 0.999 {
-            sorted[sorted.len() - 1] + 0.8
+        let pure_ocean = config.water_coverage_target >= 0.999
+            || (config.archetype == PlanetArchetype::OceanWorld && config.continental_fraction <= 0.001);
+        let sea_level = if pure_ocean {
+            sorted[sorted.len() - 1] + 1.2
         } else {
             let target_idx = ((config.water_coverage_target.clamp(0.0, 0.995) * sorted.len() as f64)
                 as usize)
@@ -319,6 +321,9 @@ impl TectonicWorld {
 
         for e in &mut elevations {
             *e -= sea_level;
+            if pure_ocean && *e > -0.5 {
+                *e = -0.5;
+            }
         }
 
         let cells = (0..total_cells)
@@ -346,8 +351,8 @@ impl TectonicWorld {
         };
 
         // Only carve liquid rivers/lakes on worlds with liquid surface water and exposed land.
-        if world.config.water_coverage_target >= 0.15
-            && world.config.water_coverage_target < 0.999
+        if !pure_ocean
+            && world.config.water_coverage_target >= 0.15
             && !matches!(
                 world.config.archetype,
                 PlanetArchetype::IceWorld | PlanetArchetype::GasGiant
@@ -842,6 +847,48 @@ impl TectonicWorld {
             }
         }
         self.apply_brush_to_local_sectors(center_dir, radius_rad, |_, cur, w| cur + delta_km * w);
+    }
+
+    /// Raises submerged seafloor smoothly up to a flat coastal plain just above sea level (+0.25 km).
+    pub fn paint_raise_out_of_sea(&mut self, center_dir: DVec3, radius_rad: f64) {
+        if radius_rad < 0.055 {
+            self.refine_sector_at(center_dir);
+        }
+        let target_plain = 0.25_f32;
+        let cos_limit = radius_rad.cos();
+        let res = self.resolution;
+        let face_stride = res * res;
+        for face in CubeFace::ALL {
+            let f_idx = face.index();
+            for y in 0..res {
+                let v = (y as f64 + 0.5) / res as f64 * 2.0 - 1.0;
+                for x in 0..res {
+                    let u = (x as f64 + 0.5) / res as f64 * 2.0 - 1.0;
+                    let dir = face_uv_to_sphere(face, u, v);
+                    let dot = dir.dot(center_dir);
+                    if dot >= cos_limit {
+                        let dist = dot.clamp(-1.0, 1.0).acos();
+                        let t = 1.0 - (dist / radius_rad) as f32;
+                        let w = Self::quintic(t);
+                        let idx = f_idx * face_stride + y * res + x;
+                        let cur = self.cells[idx].elevation_km;
+                        if cur < target_plain {
+                            self.cells[idx].elevation_km = cur + (target_plain - cur) * w;
+                            if self.cells[idx].elevation_km >= 0.0 {
+                                self.cells[idx].crust_type = CrustType::Continental;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.apply_brush_to_local_sectors(center_dir, radius_rad, |_, cur, w| {
+            if cur < target_plain {
+                cur + (target_plain - cur) * w
+            } else {
+                cur
+            }
+        });
     }
 
     /// Directional Mountain Range tool: responsive orogenic ridges & spurs aligned with stroke direction.

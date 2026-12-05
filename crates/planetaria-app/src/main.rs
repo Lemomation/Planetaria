@@ -130,7 +130,7 @@ impl eframe::App for PlanetariaApp {
                         ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
                     let p = ui.painter_at(rect);
                     p.circle_filled(rect.center(), 17.0, TEAL_FILL);
-                    p.circle_stroke(rect.center(), 17.0, egui::Stroke::new(2.0, TEAL_BORDER));
+                    p.circle_stroke(rect.center(), 17.0, egui::Stroke::new(2.0_f32, TEAL_BORDER));
                     p.circle_filled(
                         rect.center() + egui::vec2(-4.0, -4.0),
                         2.2,
@@ -139,7 +139,7 @@ impl eframe::App for PlanetariaApp {
 
                     egui::Frame::none()
                         .fill(TEAL_FILL)
-                        .stroke(egui::Stroke::new(1.5, TEAL_BORDER))
+                        .stroke(egui::Stroke::new(1.5_f32, TEAL_BORDER))
                         .rounding(6.0)
                         .inner_margin(egui::Margin::symmetric(10.0, 4.0))
                         .show(ui, |ui| {
@@ -160,7 +160,7 @@ impl eframe::App for PlanetariaApp {
                         .color(TEXT_LIGHT),
                 )
                 .fill(TEAL_FILL)
-                .stroke(egui::Stroke::new(2.0, TEAL_BORDER))
+                .stroke(egui::Stroke::new(2.0_f32, TEAL_BORDER))
                 .rounding(8.0)
                 .min_size(egui::vec2(226.0, 52.0));
 
@@ -340,7 +340,7 @@ impl eframe::App for PlanetariaApp {
                             ui.add(
                                 egui::Button::new(egui::RichText::new(label).color(TEXT_LIGHT))
                                     .fill(TEAL_FILL)
-                                    .stroke(egui::Stroke::new(1.5, TEAL_BORDER))
+                                    .stroke(egui::Stroke::new(1.5_f32, TEAL_BORDER))
                                     .rounding(18.0)
                                     .min_size(egui::vec2(36.0, 36.0)),
                             )

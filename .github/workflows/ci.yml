@@ -21,9 +21,9 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Run simulation unit tests
-        run: cargo test -p planetaria-core -p planetaria-tectonics
+        run: cargo test -p planetaria-core -p planetaria-tectonics -p planetaria-streaming
       - name: Run clippy on simulation crates
-        run: cargo clippy -p planetaria-core -p planetaria-tectonics --all-targets -- -D warnings
+        run: cargo clippy -p planetaria-core -p planetaria-tectonics -p planetaria-streaming --all-targets -- -D warnings
 
   build-windows:
     name: Test, Clippy & Build Installer (windows-latest)

@@ -3,8 +3,11 @@ use eframe::egui;
 use eframe::egui_wgpu::{self, wgpu};
 use eframe::egui_wgpu::wgpu::util::DeviceExt;
 use glam::{DVec3, Mat4, Vec3};
-use planetaria_core::{face_uv_to_sphere, CubeFace, PlanetArchetype};
-use planetaria_tectonics::{BoundaryKind, CrustType, TectonicWorld};
+use planetaria_core::{face_uv_to_sphere, CubeFace, PlanetArchetype, TileId};
+use planetaria_streaming::{
+    tile_uv_bounds, TileColorMode, TilePayload, TILE_MESH_GRID, TILE_TEX_SIZE,
+};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,13 +33,22 @@ impl ViewMode {
             ViewMode::Stress => ViewMode::Terrain,
         }
     }
+
+    pub fn to_tile_mode(self) -> TileColorMode {
+        match self {
+            ViewMode::Terrain => TileColorMode::Terrain,
+            ViewMode::Plates => TileColorMode::Plates,
+            ViewMode::Stress => TileColorMode::Stress,
+        }
+    }
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub struct GlobeVertex {
+pub struct TileVertex {
     pub pos: [f32; 3],
-    pub dir: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
 }
 
 #[repr(C)]
@@ -48,7 +60,7 @@ struct GlobeUniforms {
     atmo_color: [f32; 4],
 }
 
-const PLANET_SHADER: &str = r#"
+const TILE_SHADER: &str = r#"
 struct Uniforms {
     mvp: mat4x4<f32>,
     light_dir: vec4<f32>,
@@ -57,44 +69,47 @@ struct Uniforms {
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
-@group(0) @binding(1) var planet_cube: texture_cube<f32>;
-@group(0) @binding(2) var planet_sampler: sampler;
+@group(0) @binding(1) var tile_tex: texture_2d<f32>;
+@group(0) @binding(2) var tile_sampler: sampler;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
-    @location(1) dir: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
 };
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
-    @location(0) dir: vec3<f32>,
+    @location(0) normal: vec3<f32>,
     @location(1) world_pos: vec3<f32>,
+    @location(2) uv: vec2<f32>,
 };
 
 @vertex
-fn vs_planet(in: VsIn) -> VsOut {
+fn vs_tile(in: VsIn) -> VsOut {
     var out: VsOut;
     out.clip_pos = u.mvp * vec4<f32>(in.pos, 1.0);
-    out.dir = in.dir;
+    out.normal = in.normal;
     out.world_pos = in.pos;
+    out.uv = in.uv;
     return out;
 }
 
 @fragment
-fn fs_planet(in: VsOut) -> @location(0) vec4<f32> {
-    let n = normalize(in.dir);
-    let tex = textureSample(planet_cube, planet_sampler, n);
+fn fs_tile(in: VsOut) -> @location(0) vec4<f32> {
+    let n = normalize(in.normal);
+    let tex = textureSample(tile_tex, tile_sampler, in.uv);
     let albedo = tex.rgb;
     let elev_norm = tex.a;
 
-    // Hillshade relief using small tangent perturbations in cubemap height (alpha channel).
+    // Micro hillshade from height differences inside the 64x64 streamed tile
+    let eps = 1.0 / 64.0;
+    let h_r = textureSample(tile_tex, tile_sampler, clamp(in.uv + vec2<f32>(eps, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).a;
+    let h_u = textureSample(tile_tex, tile_sampler, clamp(in.uv + vec2<f32>(0.0, eps), vec2<f32>(0.0), vec2<f32>(1.0))).a;
     let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.9);
     let t_u = normalize(cross(n, up_ref));
     let t_v = normalize(cross(n, t_u));
-    let eps = 0.008;
-    let h_u = textureSample(planet_cube, planet_sampler, normalize(n + t_u * eps)).a;
-    let h_v = textureSample(planet_cube, planet_sampler, normalize(n + t_v * eps)).a;
-    let grad = (t_u * (elev_norm - h_u) + t_v * (elev_norm - h_v)) * 22.0;
+    let grad = (t_u * (elev_norm - h_r) + t_v * (elev_norm - h_u)) * 16.0;
 
     let is_water = elev_norm < 0.495 && u.atmo_color.w > 0.5;
     let shaded_n = select(normalize(n + grad), n, is_water);
@@ -103,35 +118,34 @@ fn fs_planet(in: VsOut) -> @location(0) vec4<f32> {
     let v = normalize(u.cam_pos.xyz - in.world_pos);
     let ndotl = max(dot(shaded_n, l), 0.0);
 
-    // Specular ocean glint
     var spec = 0.0;
     if is_water && ndotl > 0.0 {
         let h_vec = normalize(l + v);
-        spec = pow(max(dot(n, h_vec), 0.0), 48.0) * 0.42;
+        spec = pow(max(dot(n, h_vec), 0.0), 52.0) * 0.40;
     }
 
-    // Atmospheric Fresnel scattering on the limb
     let fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.4);
     let day_factor = smoothstep(-0.15, 0.35, dot(n, l));
-    let atmo = u.atmo_color.rgb * fresnel * (0.25 + 0.75 * day_factor) * 0.85;
+    let atmo = u.atmo_color.rgb * fresnel * (0.25 + 0.75 * day_factor) * 0.80;
 
-    let lit = albedo * (0.14 + ndotl * 0.92) + vec3<f32>(spec) + atmo;
+    let lit = albedo * (0.15 + ndotl * 0.90) + vec3<f32>(spec) + atmo;
     return vec4<f32>(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 
 @vertex
 fn vs_atmo(in: VsIn) -> VsOut {
     var out: VsOut;
-    let expanded = in.dir * 1.055;
+    let expanded = normalize(in.normal) * 1.055;
     out.clip_pos = u.mvp * vec4<f32>(expanded, 1.0);
-    out.dir = in.dir;
+    out.normal = in.normal;
     out.world_pos = expanded;
+    out.uv = in.uv;
     return out;
 }
 
 @fragment
 fn fs_atmo(in: VsOut) -> @location(0) vec4<f32> {
-    let n = normalize(in.dir);
+    let n = normalize(in.normal);
     let v = normalize(u.cam_pos.xyz - in.world_pos);
     let l = normalize(u.light_dir.xyz);
     let rim = pow(clamp(1.0 - abs(dot(n, v)), 0.0, 1.0), 3.0);
@@ -141,66 +155,66 @@ fn fs_atmo(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-pub struct PlanetCubeData {
-    pub face_size: u32,
-    pub faces_rgba: [Vec<u8>; 6],
-    pub version: u64,
-    pub atmo_color: [f32; 4],
+struct GpuTileTexture {
+    _texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
 }
 
-pub struct GlobeGpuState {
-    planet_pipeline: wgpu::RenderPipeline,
+pub struct OffscreenGlobeTarget {
+    pub width: u32,
+    pub height: u32,
+    pub color_texture: wgpu::Texture,
+    pub color_view: wgpu::TextureView,
+    pub depth_view: wgpu::TextureView,
+    pub egui_tex_id: egui::TextureId,
+}
+
+pub struct StreamedGlobeRenderer {
+    tile_pipeline: wgpu::RenderPipeline,
     atmo_pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
-    cube_texture: wgpu::Texture,
-    cube_size: u32,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    bind_group: wgpu::BindGroup,
-    vertex_buffer: wgpu::Buffer,
-    index_buffer: wgpu::Buffer,
-    index_count: u32,
-    cube_version: u64,
+    tile_index_buffer: wgpu::Buffer,
+    tile_index_count: u32,
+    atmo_vb: wgpu::Buffer,
+    atmo_ib: wgpu::Buffer,
+    atmo_icount: u32,
+    atmo_bg: wgpu::BindGroup,
+    gpu_tiles: HashMap<(TileId, u64), GpuTileTexture>,
+    pub offscreen: OffscreenGlobeTarget,
 }
 
-impl GlobeGpuState {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, target_format: wgpu::TextureFormat) -> Self {
+impl StreamedGlobeRenderer {
+    pub fn new(render_state: &egui_wgpu::RenderState) -> Self {
+        let device = &render_state.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("planetaria_cube_shader"),
-            source: wgpu::ShaderSource::Wgsl(PLANET_SHADER.into()),
+            label: Some("planetaria_tile_shader"),
+            source: wgpu::ShaderSource::Wgsl(TILE_SHADER.into()),
         });
 
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("planetaria_uniforms"),
+            label: Some("planetaria_tile_uniforms"),
             contents: bytemuck::bytes_of(&GlobeUniforms {
                 mvp: Mat4::IDENTITY.to_cols_array_2d(),
                 light_dir: [0.6, 0.5, 0.7, 0.0],
                 cam_pos: [0.0, 0.0, 3.0, 0.0],
-                atmo_color: [0.25, 0.58, 0.95, 1.0],
+                atmo_color: [0.28, 0.62, 0.98, 1.0],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let cube_size = 128;
-        let cube_texture = Self::create_cube_texture(device, cube_size);
-        let cube_view = cube_texture.create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::Cube),
-            ..Default::default()
-        });
-
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("planetaria_cube_sampler"),
+            label: Some("planetaria_tile_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("planetaria_bgl"),
+            label: Some("planetaria_tile_bgl"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -217,7 +231,7 @@ impl GlobeGpuState {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
                     count: None,
@@ -231,40 +245,35 @@ impl GlobeGpuState {
             ],
         });
 
-        let bind_group = Self::create_bind_group(
-            device,
-            &bind_group_layout,
-            &uniform_buffer,
-            &cube_view,
-            &sampler,
-        );
-
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("planetaria_pipeline_layout"),
+            label: Some("planetaria_tile_pl"),
             bind_group_layouts: &[&bind_group_layout],
             push_constant_ranges: &[],
         });
 
         let vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<GlobeVertex>() as wgpu::BufferAddress,
+            array_stride: std::mem::size_of::<TileVertex>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
         };
 
-        let planet_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("planetaria_planet_pipeline"),
+        let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let depth_format = wgpu::TextureFormat::Depth32Float;
+
+        let tile_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("planetaria_tile_pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: "vs_planet",
+                entry_point: "vs_tile",
                 buffers: std::slice::from_ref(&vertex_layout),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: "fs_planet",
+                entry_point: "fs_tile",
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
+                    format: color_format,
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -276,7 +285,13 @@ impl GlobeGpuState {
                 front_face: wgpu::FrontFace::Ccw,
                 ..Default::default()
             },
-            depth_stencil: None,
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
             cache: None,
@@ -295,7 +310,7 @@ impl GlobeGpuState {
                 module: &shader,
                 entry_point: "fs_atmo",
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
+                    format: color_format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -307,69 +322,62 @@ impl GlobeGpuState {
                 front_face: wgpu::FrontFace::Ccw,
                 ..Default::default()
             },
-            depth_stencil: None,
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
             cache: None,
         });
 
-        let (verts, indices) = build_smooth_sphere_mesh(48);
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("planetaria_sphere_vb"),
-            contents: bytemuck::cast_slice(&verts),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("planetaria_sphere_ib"),
-            contents: bytemuck::cast_slice(&indices),
+        // Shared index buffer for 17x17 tile grid + edge skirts (prevents T-junction cracks)
+        let tile_indices = build_tile_indices_with_skirts(TILE_MESH_GRID);
+        let tile_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("planetaria_tile_ib"),
+            contents: bytemuck::cast_slice(&tile_indices),
             usage: wgpu::BufferUsages::INDEX,
         });
 
-        let _ = queue;
-
-        Self {
-            planet_pipeline,
-            atmo_pipeline,
-            uniform_buffer,
-            cube_texture,
-            cube_size,
-            bind_group_layout,
-            sampler,
-            bind_group,
-            vertex_buffer,
-            index_buffer,
-            index_count: indices.len() as u32,
-            cube_version: 0,
-        }
-    }
-
-    fn create_cube_texture(device: &wgpu::Device, size: u32) -> wgpu::Texture {
-        device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("planetaria_cube_tex"),
-            size: wgpu::Extent3d {
-                width: size,
-                height: size,
-                depth_or_array_layers: 6,
+        // Atmosphere shell mesh + 1x1 dummy texture
+        let (atmo_verts, atmo_indices) = build_sphere_shell(32);
+        let atmo_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("planetaria_atmo_vb"),
+            contents: bytemuck::cast_slice(&atmo_verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let atmo_ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("planetaria_atmo_ib"),
+            contents: bytemuck::cast_slice(&atmo_indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let dummy_tex = device.create_texture_with_data(
+            device,
+            &render_state.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("planetaria_dummy_tex"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
             },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        })
-    }
-
-    fn create_bind_group(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        uniform_buffer: &wgpu::Buffer,
-        cube_view: &wgpu::TextureView,
-        sampler: &wgpu::Sampler,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("planetaria_bg"),
-            layout,
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &[0, 0, 0, 0],
+        );
+        let dummy_view = dummy_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let atmo_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("planetaria_atmo_bg"),
+            layout: &bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -377,265 +385,442 @@ impl GlobeGpuState {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(cube_view),
+                    resource: wgpu::BindingResource::TextureView(&dummy_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(sampler),
+                    resource: wgpu::BindingResource::Sampler(&sampler),
                 },
             ],
-        })
+        });
+
+        let (color_texture, color_view, depth_view) = create_offscreen_textures(device, 800, 600);
+        let egui_tex_id = render_state
+            .renderer
+            .write()
+            .register_native_texture(device, &color_view, wgpu::FilterMode::Linear);
+
+        Self {
+            tile_pipeline,
+            atmo_pipeline,
+            uniform_buffer,
+            bind_group_layout,
+            sampler,
+            tile_index_buffer,
+            tile_index_count: tile_indices.len() as u32,
+            atmo_vb,
+            atmo_ib,
+            atmo_icount: atmo_indices.len() as u32,
+            atmo_bg,
+            gpu_tiles: HashMap::new(),
+            offscreen: OffscreenGlobeTarget {
+                width: 800,
+                height: 600,
+                color_texture,
+                color_view,
+                depth_view,
+                egui_tex_id,
+            },
+        }
     }
-}
 
-pub struct GlobeCallback {
-    pub mvp: Mat4,
-    pub light_dir: Vec3,
-    pub cam_pos: Vec3,
-    pub cube_data: Arc<PlanetCubeData>,
-}
+    pub fn ensure_size(&mut self, render_state: &egui_wgpu::RenderState, w: u32, h: u32) {
+        let w = w.max(64);
+        let h = h.max(64);
+        if self.offscreen.width == w && self.offscreen.height == h {
+            return;
+        }
+        let (color_texture, color_view, depth_view) =
+            create_offscreen_textures(&render_state.device, w, h);
+        render_state
+            .renderer
+            .write()
+            .update_egui_texture_from_wgpu_texture(
+                &render_state.device,
+                &color_view,
+                wgpu::FilterMode::Linear,
+                self.offscreen.egui_tex_id,
+            );
+        self.offscreen.width = w;
+        self.offscreen.height = h;
+        self.offscreen.color_texture = color_texture;
+        self.offscreen.color_view = color_view;
+        self.offscreen.depth_view = depth_view;
+    }
 
-impl egui_wgpu::CallbackTrait for GlobeCallback {
-    fn prepare(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
-        _egui_encoder: &mut wgpu::CommandEncoder,
-        callback_resources: &mut egui_wgpu::CallbackResources,
-    ) -> Vec<wgpu::CommandBuffer> {
-        if let Some(state) = callback_resources.get_mut::<GlobeGpuState>() {
-            let uniforms = GlobeUniforms {
-                mvp: self.mvp.to_cols_array_2d(),
-                light_dir: [self.light_dir.x, self.light_dir.y, self.light_dir.z, 0.0],
-                cam_pos: [self.cam_pos.x, self.cam_pos.y, self.cam_pos.z, 0.0],
-                atmo_color: self.cube_data.atmo_color,
-            };
-            queue.write_buffer(&state.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frame(
+        &mut self,
+        render_state: &egui_wgpu::RenderState,
+        mvp: Mat4,
+        light_dir: Vec3,
+        cam_pos: Vec3,
+        archetype: PlanetArchetype,
+        view_mode: ViewMode,
+        visible_tiles: &[(TileId, Arc<TilePayload>, [f32; 4])],
+    ) {
+        let device = &render_state.device;
+        let queue = &render_state.queue;
 
-            if state.cube_version != self.cube_data.version {
-                let size = self.cube_data.face_size;
-                if state.cube_size != size {
-                    state.cube_texture = GlobeGpuState::create_cube_texture(device, size);
-                    state.cube_size = size;
-                    let view = state.cube_texture.create_view(&wgpu::TextureViewDescriptor {
-                        dimension: Some(wgpu::TextureViewDimension::Cube),
-                        ..Default::default()
-                    });
-                    state.bind_group = GlobeGpuState::create_bind_group(
-                        device,
-                        &state.bind_group_layout,
-                        &state.uniform_buffer,
-                        &view,
-                        &state.sampler,
-                    );
-                }
+        let is_terrain = view_mode == ViewMode::Terrain;
+        let atmo_color = match archetype {
+            PlanetArchetype::SubEarth => [0.85, 0.45, 0.25, if is_terrain { 1.0 } else { 0.0 }],
+            PlanetArchetype::IceWorld => [0.55, 0.85, 0.98, if is_terrain { 1.0 } else { 0.0 }],
+            PlanetArchetype::GasGiant => [0.90, 0.72, 0.45, 0.0],
+            _ => [0.28, 0.62, 0.98, if is_terrain { 1.0 } else { 0.0 }],
+        };
 
-                for (layer, bytes) in self.cube_data.faces_rgba.iter().enumerate() {
-                    queue.write_texture(
-                        wgpu::ImageCopyTexture {
-                            texture: &state.cube_texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d {
-                                x: 0,
-                                y: 0,
-                                z: layer as u32,
-                            },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        bytes,
-                        wgpu::ImageDataLayout {
-                            offset: 0,
-                            bytes_per_row: Some(4 * size),
-                            rows_per_image: Some(size),
-                        },
-                        wgpu::Extent3d {
-                            width: size,
-                            height: size,
+        queue.write_buffer(
+            &self.uniform_buffer,
+            0,
+            bytemuck::bytes_of(&GlobeUniforms {
+                mvp: mvp.to_cols_array_2d(),
+                light_dir: [light_dir.x, light_dir.y, light_dir.z, 0.0],
+                cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 0.0],
+                atmo_color,
+            }),
+        );
+
+        // Upload any newly streamed tile textures & build per-leaf vertex buffers
+        let mut active_keys = HashSet::new();
+        let mut draw_items = Vec::with_capacity(visible_tiles.len());
+
+        for (leaf_id, payload, uv_rect) in visible_tiles {
+            let key = (payload.id, payload.generation);
+            active_keys.insert(key);
+            if !self.gpu_tiles.contains_key(&key) {
+                let tex = device.create_texture_with_data(
+                    device,
+                    queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some("planetaria_tile_tex"),
+                        size: wgpu::Extent3d {
+                            width: TILE_TEX_SIZE as u32,
+                            height: TILE_TEX_SIZE as u32,
                             depth_or_array_layers: 1,
                         },
-                    );
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    },
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    &payload.rgba,
+                );
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("planetaria_tile_bg"),
+                    layout: &self.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.uniform_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                    ],
+                });
+                self.gpu_tiles.insert(
+                    key,
+                    GpuTileTexture {
+                        _texture: tex,
+                        bind_group: bg,
+                    },
+                );
+            }
+
+            let verts = build_leaf_tile_vertices(*leaf_id, payload, *uv_rect, archetype);
+            let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("planetaria_leaf_vb"),
+                contents: bytemuck::cast_slice(&verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            draw_items.push((key, vb));
+        }
+
+        // Keep GPU cache bounded so VRAM stays lean
+        if self.gpu_tiles.len() > 240 {
+            self.gpu_tiles.retain(|k, _| active_keys.contains(k));
+        }
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("planetaria_globe_encoder"),
+        });
+
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("planetaria_globe_rpass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.offscreen.color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.offscreen.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            // 1. Atmospheric halo
+            rpass.set_pipeline(&self.atmo_pipeline);
+            rpass.set_bind_group(0, &self.atmo_bg, &[]);
+            rpass.set_vertex_buffer(0, self.atmo_vb.slice(..));
+            rpass.set_index_buffer(self.atmo_ib.slice(..), wgpu::IndexFormat::Uint32);
+            rpass.draw_indexed(0..self.atmo_icount, 0, 0..1);
+
+            // 2. Streamed quadtree LOD tiles (Z-buffered)
+            rpass.set_pipeline(&self.tile_pipeline);
+            rpass.set_index_buffer(self.tile_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            for (key, vb) in &draw_items {
+                if let Some(gpu_tile) = self.gpu_tiles.get(key) {
+                    rpass.set_bind_group(0, &gpu_tile.bind_group, &[]);
+                    rpass.set_vertex_buffer(0, vb.slice(..));
+                    rpass.draw_indexed(0..self.tile_index_count, 0, 0..1);
                 }
-                state.cube_version = self.cube_data.version;
             }
         }
-        Vec::new()
-    }
 
-    fn paint(
-        &self,
-        _info: egui::PaintCallbackInfo,
-        render_pass: &mut wgpu::RenderPass<'static>,
-        callback_resources: &egui_wgpu::CallbackResources,
-    ) {
-        if let Some(state) = callback_resources.get::<GlobeGpuState>() {
-            // 1. Atmospheric limb halo behind/around the planet
-            render_pass.set_pipeline(&state.atmo_pipeline);
-            render_pass.set_bind_group(0, &state.bind_group, &[]);
-            render_pass.set_vertex_buffer(0, state.vertex_buffer.slice(..));
-            render_pass.set_index_buffer(state.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            render_pass.draw_indexed(0..state.index_count, 0, 0..1);
-
-            // 2. Seamless shaded planet sphere
-            render_pass.set_pipeline(&state.planet_pipeline);
-            render_pass.set_bind_group(0, &state.bind_group, &[]);
-            render_pass.draw_indexed(0..state.index_count, 0, 0..1);
-        }
+        queue.submit(Some(encoder.finish()));
     }
 }
 
-fn build_smooth_sphere_mesh(segs: usize) -> (Vec<GlobeVertex>, Vec<u32>) {
-    let mut vertices = Vec::with_capacity(6 * (segs + 1) * (segs + 1));
-    let mut indices = Vec::with_capacity(6 * segs * segs * 6);
+fn create_offscreen_textures(
+    device: &wgpu::Device,
+    w: u32,
+    h: u32,
+) -> (wgpu::Texture, wgpu::TextureView, wgpu::TextureView) {
+    let color_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("planetaria_offscreen_color"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
+    let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("planetaria_offscreen_depth"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+    (color_texture, color_view, depth_view)
+}
+
+fn build_leaf_tile_vertices(
+    leaf_id: TileId,
+    payload: &TilePayload,
+    uv_rect: [f32; 4],
+    archetype: PlanetArchetype,
+) -> Vec<TileVertex> {
+    let g = TILE_MESH_GRID;
+    let (u0, u1, v0, v1) = tile_uv_bounds(leaf_id);
+    let mut verts = Vec::with_capacity(g * g + g * 4);
+    let is_fluid = archetype == PlanetArchetype::GasGiant;
+
+    let sample_payload_elev = |u_norm: f32, v_norm: f32| -> f32 {
+        if is_fluid {
+            return 0.0;
+        }
+        let lx = (u_norm * (g - 1) as f32).clamp(0.0, (g - 1) as f32);
+        let ly = (v_norm * (g - 1) as f32).clamp(0.0, (g - 1) as f32);
+        let x0 = lx.floor() as usize;
+        let y0 = ly.floor() as usize;
+        let x1 = (x0 + 1).min(g - 1);
+        let y1 = (y0 + 1).min(g - 1);
+        let tx = lx - x0 as f32;
+        let ty = ly - y0 as f32;
+        let e00 = payload.elevations_km[y0 * g + x0];
+        let e10 = payload.elevations_km[y0 * g + x1];
+        let e01 = payload.elevations_km[y1 * g + x0];
+        let e11 = payload.elevations_km[y1 * g + x1];
+        let top = e00 + (e10 - e00) * tx;
+        let bot = e01 + (e11 - e01) * tx;
+        let elev = top + (bot - top) * ty;
+        (elev.max(0.0) / 180.0).min(0.045)
+    };
+
+    // Main 17x17 tile vertices
+    for gy in 0..g {
+        let tv = gy as f32 / (g - 1) as f32;
+        let v = v0 + (v1 - v0) * tv as f64;
+        let tex_v = uv_rect[1] + tv * uv_rect[3];
+        for gx in 0..g {
+            let tu = gx as f32 / (g - 1) as f32;
+            let u = u0 + (u1 - u0) * tu as f64;
+            let tex_u = uv_rect[0] + tu * uv_rect[2];
+            let dir = face_uv_to_sphere(leaf_id.face, u, v);
+            let disp = sample_payload_elev(tex_u, tex_v);
+            let pos = dir * (1.0 + disp as f64);
+            verts.push(TileVertex {
+                pos: [pos.x as f32, pos.y as f32, pos.z as f32],
+                normal: [dir.x as f32, dir.y as f32, dir.z as f32],
+                uv: [tex_u, tex_v],
+            });
+        }
+    }
+
+    // 4 edge skirts pushed inward slightly to eliminate T-junction cracks between LODs
+    let skirt_drop = 0.008;
+    // Top edge (gy = 0)
+    for gx in 0..g {
+        let mut v = verts[gx];
+        v.pos = [
+            v.pos[0] - v.normal[0] * skirt_drop,
+            v.pos[1] - v.normal[1] * skirt_drop,
+            v.pos[2] - v.normal[2] * skirt_drop,
+        ];
+        verts.push(v);
+    }
+    // Bottom edge (gy = g - 1)
+    for gx in 0..g {
+        let mut v = verts[(g - 1) * g + gx];
+        v.pos = [
+            v.pos[0] - v.normal[0] * skirt_drop,
+            v.pos[1] - v.normal[1] * skirt_drop,
+            v.pos[2] - v.normal[2] * skirt_drop,
+        ];
+        verts.push(v);
+    }
+    // Left edge (gx = 0)
+    for gy in 0..g {
+        let mut v = verts[gy * g];
+        v.pos = [
+            v.pos[0] - v.normal[0] * skirt_drop,
+            v.pos[1] - v.normal[1] * skirt_drop,
+            v.pos[2] - v.normal[2] * skirt_drop,
+        ];
+        verts.push(v);
+    }
+    // Right edge (gx = g - 1)
+    for gy in 0..g {
+        let mut v = verts[gy * g + (g - 1)];
+        v.pos = [
+            v.pos[0] - v.normal[0] * skirt_drop,
+            v.pos[1] - v.normal[1] * skirt_drop,
+            v.pos[2] - v.normal[2] * skirt_drop,
+        ];
+        verts.push(v);
+    }
+
+    verts
+}
+
+fn build_tile_indices_with_skirts(g: usize) -> Vec<u32> {
+    let mut idx = Vec::with_capacity((g - 1) * (g - 1) * 6 + (g - 1) * 24);
+    let gu = g as u32;
+    for y in 0..(gu - 1) {
+        for x in 0..(gu - 1) {
+            let i0 = y * gu + x;
+            let i1 = i0 + 1;
+            let i2 = i0 + gu;
+            let i3 = i2 + 1;
+            idx.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
+        }
+    }
+
+    let base_top = gu * gu;
+    let base_bot = base_top + gu;
+    let base_left = base_bot + gu;
+    let base_right = base_left + gu;
+
+    for i in 0..(gu - 1) {
+        // Top skirt
+        let e0 = i;
+        let e1 = i + 1;
+        let s0 = base_top + i;
+        let s1 = base_top + i + 1;
+        idx.extend_from_slice(&[s0, s1, e0, s1, e1, e0]);
+
+        // Bottom skirt
+        let e0 = (gu - 1) * gu + i;
+        let e1 = e0 + 1;
+        let s0 = base_bot + i;
+        let s1 = base_bot + i + 1;
+        idx.extend_from_slice(&[e0, e1, s0, e1, s1, s0]);
+
+        // Left skirt
+        let e0 = i * gu;
+        let e1 = (i + 1) * gu;
+        let s0 = base_left + i;
+        let s1 = base_left + i + 1;
+        idx.extend_from_slice(&[e0, e1, s0, e1, s1, s0]);
+
+        // Right skirt
+        let e0 = i * gu + (gu - 1);
+        let e1 = (i + 1) * gu + (gu - 1);
+        let s0 = base_right + i;
+        let s1 = base_right + i + 1;
+        idx.extend_from_slice(&[s0, s1, e0, s1, e1, e0]);
+    }
+
+    idx
+}
+
+fn build_sphere_shell(segs: usize) -> (Vec<TileVertex>, Vec<u32>) {
+    let mut verts = Vec::with_capacity(6 * (segs + 1) * (segs + 1));
+    let mut idx = Vec::with_capacity(6 * segs * segs * 6);
     for face in CubeFace::ALL {
-        let base_vertex = vertices.len() as u32;
+        let base = verts.len() as u32;
         for y in 0..=segs {
             let v = (y as f64 / segs as f64) * 2.0 - 1.0;
             for x in 0..=segs {
                 let u = (x as f64 / segs as f64) * 2.0 - 1.0;
-                let dir = face_uv_to_sphere(face, u, v);
-                let d = [dir.x as f32, dir.y as f32, dir.z as f32];
-                vertices.push(GlobeVertex { pos: d, dir: d });
+                let d = face_uv_to_sphere(face, u, v);
+                let arr = [d.x as f32, d.y as f32, d.z as f32];
+                verts.push(TileVertex {
+                    pos: arr,
+                    normal: arr,
+                    uv: [0.0, 0.0],
+                });
             }
         }
-        let stride = (segs + 1) as u32;
+        let s = (segs + 1) as u32;
         for y in 0..segs as u32 {
             for x in 0..segs as u32 {
-                let i0 = base_vertex + y * stride + x;
+                let i0 = base + y * s + x;
                 let i1 = i0 + 1;
-                let i2 = i0 + stride;
+                let i2 = i0 + s;
                 let i3 = i2 + 1;
-                indices.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
+                idx.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
             }
         }
     }
-    (vertices, indices)
-}
-
-/// Converts standard GPU cubemap `(layer, u, v)` in `[-1, 1]` to a unit sphere vector.
-fn cubemap_layer_uv_to_dir(layer: usize, u: f64, v: f64) -> DVec3 {
-    // Standard D3D12/Vulkan/wgpu cubemap face basis:
-    let raw = match layer {
-        0 => DVec3::new(1.0, -v, -u),  // +X
-        1 => DVec3::new(-1.0, -v, u),  // -X
-        2 => DVec3::new(u, 1.0, v),    // +Y
-        3 => DVec3::new(u, -1.0, -v),  // -Y
-        4 => DVec3::new(u, -v, 1.0),   // +Z
-        _ => DVec3::new(-u, -v, -1.0), // -Z
-    };
-    raw.normalize()
-}
-
-pub fn build_planet_cubemap(world: &TectonicWorld, view_mode: ViewMode, version: u64) -> PlanetCubeData {
-    let size = 128u32;
-    let mut faces_rgba: [Vec<u8>; 6] = std::array::from_fn(|_| Vec::with_capacity((size * size * 4) as usize));
-    let is_terrain = view_mode == ViewMode::Terrain;
-
-    for (layer, buf) in faces_rgba.iter_mut().enumerate() {
-        for y in 0..size {
-            let v = ((y as f64 + 0.5) / size as f64) * 2.0 - 1.0;
-            for x in 0..size {
-                let u = ((x as f64 + 0.5) / size as f64) * 2.0 - 1.0;
-                let dir = cubemap_layer_uv_to_dir(layer, u, v);
-                let (elev_km, stress, water_flow) = world.sample_bilinear(dir);
-                let cell = world.sample(dir);
-
-                let rgb = match view_mode {
-                    ViewMode::Terrain => {
-                        terrain_color(world.config.archetype, cell.crust_type, elev_km, water_flow)
-                    }
-                    ViewMode::Plates => {
-                        let c = world.plates[cell.plate_id as usize].color;
-                        [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]
-                    }
-                    ViewMode::Stress => stress_color(cell.boundary, stress),
-                };
-
-                let elev_byte = (((elev_km + 10.0) / 20.0).clamp(0.0, 1.0) * 255.0) as u8;
-                buf.push((rgb[0].clamp(0.0, 1.0) * 255.0) as u8);
-                buf.push((rgb[1].clamp(0.0, 1.0) * 255.0) as u8);
-                buf.push((rgb[2].clamp(0.0, 1.0) * 255.0) as u8);
-                buf.push(elev_byte);
-            }
-        }
-    }
-
-    let atmo_color = match world.config.archetype {
-        PlanetArchetype::SubEarth => [0.85, 0.45, 0.25, if is_terrain { 1.0 } else { 0.0 }],
-        PlanetArchetype::IceWorld => [0.55, 0.85, 0.98, if is_terrain { 1.0 } else { 0.0 }],
-        PlanetArchetype::GasGiant => [0.90, 0.72, 0.45, 0.0],
-        _ => [0.28, 0.62, 0.98, if is_terrain { 1.0 } else { 0.0 }],
-    };
-
-    PlanetCubeData {
-        face_size: size,
-        faces_rgba,
-        version,
-        atmo_color,
-    }
-}
-
-fn terrain_color(
-    archetype: PlanetArchetype,
-    crust: CrustType,
-    elev_km: f32,
-    water_flow: f32,
-) -> [f32; 3] {
-    if crust == CrustType::FluidBand {
-        let t = (elev_km * 0.5 + 0.5).clamp(0.0, 1.0);
-        return [0.56 + 0.34 * t, 0.40 + 0.38 * t, 0.25 + 0.30 * t];
-    }
-
-    if elev_km < 0.0 {
-        let t = (1.0 + elev_km / 6.0).clamp(0.0, 1.0);
-        return [0.04 + 0.12 * t, 0.14 + 0.32 * t, 0.32 + 0.38 * t];
-    }
-
-    let mut land = match archetype {
-        PlanetArchetype::SubEarth => {
-            // Rusty basaltic lowlands to dusty ochre highlands
-            let t = (elev_km / 6.0).clamp(0.0, 1.0);
-            [0.52 + 0.28 * t, 0.28 + 0.22 * t, 0.18 + 0.16 * t]
-        }
-        PlanetArchetype::IceWorld => {
-            let t = (elev_km / 5.0).clamp(0.0, 1.0);
-            [0.68 + 0.25 * t, 0.78 + 0.18 * t, 0.88 + 0.10 * t]
-        }
-        _ => {
-            if elev_km < 0.7 {
-                let t = (elev_km / 0.7).clamp(0.0, 1.0);
-                [0.20 + 0.14 * t, 0.44 + 0.06 * t, 0.20 - 0.02 * t]
-            } else if elev_km < 2.8 {
-                let t = ((elev_km - 0.7) / 2.1).clamp(0.0, 1.0);
-                [0.34 + 0.20 * t, 0.48 - 0.06 * t, 0.20 + 0.08 * t]
-            } else {
-                let t = ((elev_km - 2.8) / 3.8).clamp(0.0, 1.0);
-                [0.54 + 0.40 * t, 0.44 + 0.48 * t, 0.34 + 0.58 * t]
-            }
-        }
-    };
-
-    // Blend carved rivers & basin lakes cleanly onto land
-    if water_flow > 0.05 {
-        let w = (water_flow * 0.9).clamp(0.0, 0.95);
-        let river_col = [0.14, 0.46, 0.72];
-        land = [
-            land[0] * (1.0 - w) + river_col[0] * w,
-            land[1] * (1.0 - w) + river_col[1] * w,
-            land[2] * (1.0 - w) + river_col[2] * w,
-        ];
-    }
-    land
-}
-
-fn stress_color(boundary: BoundaryKind, stress: f32) -> [f32; 3] {
-    match boundary {
-        BoundaryKind::Interior => [0.20, 0.23, 0.27],
-        BoundaryKind::Convergent => [0.92, 0.22 + 0.20 * (1.0 - stress.abs()), 0.18],
-        BoundaryKind::Divergent => [0.18, 0.74, 0.90],
-        BoundaryKind::Transform => [0.88, 0.74, 0.22],
-    }
+    (verts, idx)
 }
 
 pub fn ray_sphere_intersect(origin: DVec3, dir: DVec3) -> Option<DVec3> {

@@ -1,0 +1,479 @@
+use glam::DVec3;
+use planetaria_core::{face_uv_to_sphere, CubeFace, PlanetArchetype, TileId};
+use planetaria_tectonics::noise::{fbm_3d, ridged_fbm_3d};
+use planetaria_tectonics::{BoundaryKind, CrustType, TectonicWorld};
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+
+pub const TILE_TEX_SIZE: usize = 64;
+pub const TILE_MESH_GRID: usize = 17;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileColorMode {
+    Terrain,
+    Plates,
+    Stress,
+}
+
+#[derive(Debug, Clone)]
+pub struct TilePayload {
+    pub id: TileId,
+    pub generation: u64,
+    pub rgba: Vec<u8>,
+    pub elevations_km: Vec<f32>,
+    pub byte_size: usize,
+}
+
+struct CachedTile {
+    payload: Arc<TilePayload>,
+    last_used_tick: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StreamingStats {
+    pub visible_leaves: usize,
+    pub cached_tiles: usize,
+    pub cached_bytes: usize,
+    pub pending_tiles: usize,
+    pub max_active_lod: u8,
+}
+
+/// Returns `(u_min, u_max, v_min, v_max)` in `[-1.0, 1.0]` for a quadtree tile.
+pub fn tile_uv_bounds(id: TileId) -> (f64, f64, f64, f64) {
+    let n = (1u32 << id.lod) as f64;
+    let step = 2.0 / n;
+    let u0 = -1.0 + id.x as f64 * step;
+    let u1 = u0 + step;
+    let v0 = -1.0 + id.y as f64 * step;
+    let v1 = v0 + step;
+    (u0, u1, v0, v1)
+}
+
+pub fn parent_tile(id: TileId) -> Option<TileId> {
+    if id.lod == 0 {
+        None
+    } else {
+        Some(TileId {
+            face: id.face,
+            lod: id.lod - 1,
+            x: id.x >> 1,
+            y: id.y >> 1,
+        })
+    }
+}
+
+/// Hierarchical spherical quadtree tile streamer with background generation and LRU eviction.
+pub struct TileStreamer {
+    world: Arc<TectonicWorld>,
+    color_mode: TileColorMode,
+    generation: u64,
+    cache: HashMap<TileId, CachedTile>,
+    pending: HashSet<TileId>,
+    tx: Sender<TilePayload>,
+    rx: Receiver<TilePayload>,
+    tick: u64,
+    max_cache_bytes: usize,
+    total_cached_bytes: usize,
+    max_lod: u8,
+    last_stats: StreamingStats,
+}
+
+impl TileStreamer {
+    pub fn new(world: Arc<TectonicWorld>, max_cache_bytes: usize) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let mut streamer = Self {
+            world,
+            color_mode: TileColorMode::Terrain,
+            generation: 1,
+            cache: HashMap::new(),
+            pending: HashSet::new(),
+            tx,
+            rx,
+            tick: 0,
+            max_cache_bytes: max_cache_bytes.max(4 * 1024 * 1024),
+            total_cached_bytes: 0,
+            max_lod: 6,
+            last_stats: StreamingStats::default(),
+        };
+        // Pre-populate LOD 0 root tiles synchronously so the globe renders immediately on frame 1.
+        for face in CubeFace::ALL {
+            let id = TileId {
+                face,
+                lod: 0,
+                x: 0,
+                y: 0,
+            };
+            let payload = synthesize_tile(&streamer.world, id, streamer.color_mode, 1);
+            streamer.insert_cached(payload);
+        }
+        streamer
+    }
+
+    pub fn update_world(&mut self, world: Arc<TectonicWorld>, color_mode: TileColorMode) {
+        self.world = world;
+        self.color_mode = color_mode;
+        self.generation += 1;
+        self.pending.clear();
+        // Refresh LOD 0 roots immediately so coarse globe updates instantaneously on brush strokes.
+        for face in CubeFace::ALL {
+            let id = TileId {
+                face,
+                lod: 0,
+                x: 0,
+                y: 0,
+            };
+            let payload = synthesize_tile(&self.world, id, self.color_mode, self.generation);
+            self.insert_cached(payload);
+        }
+    }
+
+    pub fn set_color_mode(&mut self, color_mode: TileColorMode) {
+        if self.color_mode != color_mode {
+            let w = Arc::clone(&self.world);
+            self.update_world(w, color_mode);
+        }
+    }
+
+    pub fn stats(&self) -> StreamingStats {
+        self.last_stats
+    }
+
+    /// Drains completed async tile builds, updates LRU cache, selects visible LOD leaves,
+    /// and returns `(resolved_tile_payload, uv_subrect_in_payload)` for every visible leaf.
+    pub fn frame_step(
+        &mut self,
+        cam_pos: DVec3,
+    ) -> Vec<(TileId, Arc<TilePayload>, [f32; 4])> {
+        self.tick += 1;
+
+        while let Ok(tile) = self.rx.try_recv() {
+            self.pending.remove(&tile.id);
+            if tile.generation == self.generation {
+                self.insert_cached(tile);
+            }
+        }
+
+        let leaves = self.select_leaves(cam_pos);
+        let mut max_active_lod = 0u8;
+        let mut to_request = Vec::new();
+        let mut render_list = Vec::with_capacity(leaves.len());
+
+        for leaf in &leaves {
+            max_active_lod = max_active_lod.max(leaf.lod);
+            let need_fresh = match self.cache.get(leaf) {
+                Some(entry) => entry.payload.generation != self.generation,
+                None => true,
+            };
+            if need_fresh && !self.pending.contains(leaf) {
+                to_request.push(*leaf);
+            }
+
+            if let Some((payload, uv_rect)) = self.resolve_tile_or_ancestor(*leaf) {
+                render_list.push((*leaf, payload, uv_rect));
+            }
+        }
+
+        // Dispatch up to 12 background tile builds per frame, coarsest-first.
+        to_request.sort_by_key(|id| id.lod);
+        for id in to_request.into_iter().take(12) {
+            if self.pending.len() >= 24 {
+                break;
+            }
+            self.pending.insert(id);
+            let world = Arc::clone(&self.world);
+            let mode = self.color_mode;
+            let gen = self.generation;
+            let tx = self.tx.clone();
+            rayon::spawn(move || {
+                let payload = synthesize_tile(&world, id, mode, gen);
+                let _ = tx.send(payload);
+            });
+        }
+
+        self.evict_lru();
+
+        self.last_stats = StreamingStats {
+            visible_leaves: leaves.len(),
+            cached_tiles: self.cache.len(),
+            cached_bytes: self.total_cached_bytes,
+            pending_tiles: self.pending.len(),
+            max_active_lod,
+        };
+
+        render_list
+    }
+
+    fn insert_cached(&mut self, payload: TilePayload) {
+        let id = payload.id;
+        let new_bytes = payload.byte_size;
+        if let Some(old) = self.cache.remove(&id) {
+            self.total_cached_bytes = self.total_cached_bytes.saturating_sub(old.payload.byte_size);
+        }
+        self.total_cached_bytes += new_bytes;
+        self.cache.insert(
+            id,
+            CachedTile {
+                payload: Arc::new(payload),
+                last_used_tick: self.tick,
+            },
+        );
+    }
+
+    fn evict_lru(&mut self) {
+        if self.total_cached_bytes <= self.max_cache_bytes {
+            return;
+        }
+        let mut evict_candidates: Vec<(TileId, u64)> = self
+            .cache
+            .iter()
+            .filter(|(id, _)| id.lod > 0) // Always retain the 6 LOD 0 fallback tiles
+            .map(|(id, c)| (*id, c.last_used_tick))
+            .collect();
+        evict_candidates.sort_by_key(|&(_, t)| t);
+
+        for (id, _) in evict_candidates {
+            if self.total_cached_bytes <= self.max_cache_bytes {
+                break;
+            }
+            if let Some(removed) = self.cache.remove(&id) {
+                self.total_cached_bytes =
+                    self.total_cached_bytes.saturating_sub(removed.payload.byte_size);
+            }
+        }
+    }
+
+    fn resolve_tile_or_ancestor(&mut self, leaf: TileId) -> Option<(Arc<TilePayload>, [f32; 4])> {
+        let mut cur = Some(leaf);
+        while let Some(id) = cur {
+            if let Some(entry) = self.cache.get_mut(&id) {
+                entry.last_used_tick = self.tick;
+                // Compute sub-UV rectangle of `leaf` inside ancestor `id`
+                let diff = leaf.lod - id.lod;
+                let scale = 1.0 / ((1u32 << diff) as f32);
+                let mask = (1u32 << diff) - 1;
+                let ox = (leaf.x & mask) as f32 * scale;
+                let oy = (leaf.y & mask) as f32 * scale;
+                return Some((Arc::clone(&entry.payload), [ox, oy, scale, scale]));
+            }
+            cur = parent_tile(id);
+        }
+        None
+    }
+
+    fn select_leaves(&self, cam_pos: DVec3) -> Vec<TileId> {
+        let mut leaves = Vec::new();
+        for face in CubeFace::ALL {
+            self.visit_quadtree(
+                TileId {
+                    face,
+                    lod: 0,
+                    x: 0,
+                    y: 0,
+                },
+                cam_pos,
+                &mut leaves,
+            );
+        }
+        leaves
+    }
+
+    fn visit_quadtree(&self, id: TileId, cam_pos: DVec3, out: &mut Vec<TileId>) {
+        let (u0, u1, v0, v1) = tile_uv_bounds(id);
+        let uc = 0.5 * (u0 + u1);
+        let vc = 0.5 * (v0 + v1);
+        let center = face_uv_to_sphere(id.face, uc, vc);
+        let corner = face_uv_to_sphere(id.face, u0, v0);
+        let tile_radius = (corner - center).length();
+
+        // Horizon cull: if the farthest visible rim of the tile faces away from camera, skip.
+        let cam_dir = cam_pos.normalize();
+        let cam_dist = cam_pos.length().max(1.01);
+        let horizon_cos = (1.0 / cam_dist) - 0.12 - tile_radius;
+        if center.dot(cam_dir) < horizon_cos && id.lod > 0 {
+            return;
+        }
+
+        // Split metric based on projected chord / distance to surface tile
+        let dist = (cam_pos - center).length().max(0.02);
+        let chord = 1.45 / ((1u32 << id.lod) as f64);
+        let should_split = id.lod < self.max_lod && (chord / dist) > 0.36;
+
+        if should_split {
+            let next_lod = id.lod + 1;
+            let bx = id.x * 2;
+            let by = id.y * 2;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    self.visit_quadtree(
+                        TileId {
+                            face: id.face,
+                            lod: next_lod,
+                            x: bx + dx,
+                            y: by + dy,
+                        },
+                        cam_pos,
+                        out,
+                    );
+                }
+            }
+        } else {
+            out.push(id);
+        }
+    }
+}
+
+/// Synthesizes a high-resolution tile texture & elevation mesh by blending the macro
+/// `TectonicWorld` field with deterministic multi-octave micro-detail.
+pub fn synthesize_tile(
+    world: &TectonicWorld,
+    id: TileId,
+    mode: TileColorMode,
+    generation: u64,
+) -> TilePayload {
+    let (u0, u1, v0, v1) = tile_uv_bounds(id);
+    let mut rgba = Vec::with_capacity(TILE_TEX_SIZE * TILE_TEX_SIZE * 4);
+    let seed = world.config.seed;
+    let is_fluid = world.config.archetype == PlanetArchetype::GasGiant;
+
+    for py in 0..TILE_TEX_SIZE {
+        let tv = (py as f64 + 0.5) / TILE_TEX_SIZE as f64;
+        let v = v0 + (v1 - v0) * tv;
+        for px in 0..TILE_TEX_SIZE {
+            let tu = (px as f64 + 0.5) / TILE_TEX_SIZE as f64;
+            let u = u0 + (u1 - u0) * tu;
+            let dir = face_uv_to_sphere(id.face, u, v);
+
+            let (base_elev, stress, water_flow) = world.sample_bicubic_or_smooth(dir);
+            let cell = world.sample(dir);
+
+            // Progressive micro-detail: smooth macro terrain + crisp high-frequency geology at close zoom
+            let elev_km = if is_fluid {
+                base_elev
+            } else {
+                let micro_mask = (base_elev.abs() * 0.45 + 0.25).min(1.0) as f64;
+                let detail = fbm_3d(dir * 26.0, seed + 401, 4) * 0.42
+                    + (ridged_fbm_3d(dir * 48.0, seed + 809, 3) - 0.35)
+                        * 0.55
+                        * stress.max(0.0) as f64;
+                base_elev + (detail * micro_mask) as f32
+            };
+
+            let rgb = match mode {
+                TileColorMode::Terrain => {
+                    tile_terrain_color(world.config.archetype, cell.crust_type, elev_km, water_flow)
+                }
+                TileColorMode::Plates => {
+                    let c = world.plates[cell.plate_id as usize].color;
+                    [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]
+                }
+                TileColorMode::Stress => tile_stress_color(cell.boundary, stress),
+            };
+
+            let elev_byte = (((elev_km + 10.0) / 20.0).clamp(0.0, 1.0) * 255.0) as u8;
+            rgba.push((rgb[0].clamp(0.0, 1.0) * 255.0) as u8);
+            rgba.push((rgb[1].clamp(0.0, 1.0) * 255.0) as u8);
+            rgba.push((rgb[2].clamp(0.0, 1.0) * 255.0) as u8);
+            rgba.push(elev_byte);
+        }
+    }
+
+    // Mesh vertex elevations for 3D terrain relief
+    let mut elevations_km = Vec::with_capacity(TILE_MESH_GRID * TILE_MESH_GRID);
+    for gy in 0..TILE_MESH_GRID {
+        let tv = gy as f64 / (TILE_MESH_GRID - 1) as f64;
+        let v = v0 + (v1 - v0) * tv;
+        for gx in 0..TILE_MESH_GRID {
+            let tu = gx as f64 / (TILE_MESH_GRID - 1) as f64;
+            let u = u0 + (u1 - u0) * tu;
+            let dir = face_uv_to_sphere(id.face, u, v);
+            let (base_elev, _, _) = world.sample_bicubic_or_smooth(dir);
+            elevations_km.push(if is_fluid { 0.0 } else { base_elev });
+        }
+    }
+
+    let byte_size = rgba.len() + elevations_km.len() * std::mem::size_of::<f32>();
+    TilePayload {
+        id,
+        generation,
+        rgba,
+        elevations_km,
+        byte_size,
+    }
+}
+
+fn tile_terrain_color(
+    archetype: PlanetArchetype,
+    crust: CrustType,
+    elev_km: f32,
+    water_flow: f32,
+) -> [f32; 3] {
+    if crust == CrustType::FluidBand {
+        let t = (elev_km * 0.5 + 0.5).clamp(0.0, 1.0);
+        return [0.56 + 0.34 * t, 0.40 + 0.38 * t, 0.25 + 0.30 * t];
+    }
+
+    if elev_km < 0.0 {
+        let t = (1.0 + elev_km / 6.5).clamp(0.0, 1.0);
+        return [0.04 + 0.13 * t, 0.13 + 0.33 * t, 0.31 + 0.40 * t];
+    }
+
+    let mut land = match archetype {
+        PlanetArchetype::SubEarth => {
+            let t = (elev_km / 6.0).clamp(0.0, 1.0);
+            [0.52 + 0.28 * t, 0.28 + 0.22 * t, 0.18 + 0.16 * t]
+        }
+        PlanetArchetype::IceWorld => {
+            let t = (elev_km / 5.0).clamp(0.0, 1.0);
+            [0.68 + 0.25 * t, 0.78 + 0.18 * t, 0.88 + 0.10 * t]
+        }
+        _ => {
+            if elev_km < 0.75 {
+                let t = (elev_km / 0.75).clamp(0.0, 1.0);
+                [0.20 + 0.14 * t, 0.44 + 0.06 * t, 0.20 - 0.02 * t]
+            } else if elev_km < 2.9 {
+                let t = ((elev_km - 0.75) / 2.15).clamp(0.0, 1.0);
+                [0.34 + 0.20 * t, 0.48 - 0.06 * t, 0.20 + 0.08 * t]
+            } else {
+                let t = ((elev_km - 2.9) / 3.8).clamp(0.0, 1.0);
+                [0.54 + 0.40 * t, 0.44 + 0.48 * t, 0.34 + 0.58 * t]
+            }
+        }
+    };
+
+    if water_flow > 0.05 {
+        let w = (water_flow * 0.92).clamp(0.0, 0.96);
+        let river_col = [0.12, 0.45, 0.74];
+        land = [
+            land[0] * (1.0 - w) + river_col[0] * w,
+            land[1] * (1.0 - w) + river_col[1] * w,
+            land[2] * (1.0 - w) + river_col[2] * w,
+        ];
+    }
+    land
+}
+
+fn tile_stress_color(boundary: BoundaryKind, stress: f32) -> [f32; 3] {
+    match boundary {
+        BoundaryKind::Interior => [0.20, 0.23, 0.27],
+        BoundaryKind::Convergent => [0.92, 0.22 + 0.20 * (1.0 - stress.abs()), 0.18],
+        BoundaryKind::Divergent => [0.18, 0.74, 0.90],
+        BoundaryKind::Transform => [0.88, 0.74, 0.22],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use planetaria_core::PlanetConfig;
+
+    #[test]
+    fn streamer_respects_cache_budget_and_loads_leaves() {
+        let world = Arc::new(TectonicWorld::generate(PlanetConfig::default(), 24));
+        let mut streamer = TileStreamer::new(world, 6 * 1024 * 1024);
+        let leaves = streamer.frame_step(DVec3::new(0.0, 0.0, 1.35));
+        assert!(!leaves.is_empty());
+        let stats = streamer.stats();
+        assert!(stats.cached_bytes <= 6 * 1024 * 1024);
+    }
+}

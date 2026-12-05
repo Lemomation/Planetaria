@@ -3,11 +3,12 @@ resolver = "2"
 members = [
     "crates/planetaria-core",
     "crates/planetaria-tectonics",
+    "crates/planetaria-streaming",
     "crates/planetaria-app",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["Lemomation"]
 license = "MIT"

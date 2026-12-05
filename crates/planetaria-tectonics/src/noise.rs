@@ -50,6 +50,10 @@ pub fn value_noise_3d(p: DVec3, seed: u64) -> f64 {
 }
 
 pub fn fbm_3d(p: DVec3, seed: u64, octaves: u32) -> f64 {
+    fbm_3d_gain(p, seed, octaves, 0.5)
+}
+
+pub fn fbm_3d_gain(p: DVec3, seed: u64, octaves: u32, gain: f64) -> f64 {
     let mut sum = 0.0;
     let mut amp = 0.5;
     let mut freq = 1.0;
@@ -57,7 +61,7 @@ pub fn fbm_3d(p: DVec3, seed: u64, octaves: u32) -> f64 {
     for o in 0..octaves {
         sum += amp * value_noise_3d(p * freq, seed.wrapping_add(o as u64 * 1013));
         norm += amp;
-        amp *= 0.5;
+        amp *= gain;
         freq *= 2.03;
     }
     if norm > 0.0 {

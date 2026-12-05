@@ -7,13 +7,14 @@ use eframe::egui;
 use glam::{DVec3, Mat4, Vec3};
 use globe_renderer::{ray_sphere_intersect, StreamedGlobeRenderer, ViewMode};
 use planetaria_core::{
-    dir_to_lat_lon, face_uv_to_sphere, great_circle_distance_km, DifferentiationProfile,
-    PlanetArchetype, PlanetConfig, SplitMix64,
+    dir_to_lat_lon, great_circle_distance_km, DifferentiationProfile, PlanetArchetype, PlanetConfig,
+    SplitMix64,
 };
-use planetaria_streaming::{tile_uv_bounds, TileStreamer};
+use planetaria_streaming::TileStreamer;
 use planetaria_tectonics::{
-    delete_world, format_bytes, list_worlds, load_world, save_world, worlds_dir, TectonicWorld,
-    WorldSnapshot, WorldSummary,
+    delete_world, format_bytes, lat_lon_to_sphere, list_worlds, load_world, save_world,
+    sector_lat_lon_bounds, worlds_dir, TectonicWorld, WorldSnapshot, WorldSummary,
+    LOCAL_SECTOR_LOD, LOCAL_SECTOR_RES,
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -32,6 +33,8 @@ const TEAL_BORDER: egui::Color32 = egui::Color32::from_rgb(72, 162, 184);
 const GOLD_ACCENT: egui::Color32 = egui::Color32::from_rgb(235, 192, 84);
 const TEXT_LIGHT: egui::Color32 = egui::Color32::from_rgb(236, 242, 246);
 const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(165, 174, 182);
+
+const APP_ICON_RGBA: &[u8] = include_bytes!("../../../assets/planetaria-icon-128.rgba");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppScreen {
@@ -253,6 +256,7 @@ struct PlanetariaApp {
     search_query: String,
     menu_error: Option<String>,
     update_status: Arc<Mutex<UpdateStatus>>,
+    logo_tex: Option<egui::TextureHandle>,
 
     // Wizard state
     draft_config: PlanetConfig,
@@ -308,6 +312,12 @@ impl PlanetariaApp {
         }
 
         let saved_worlds = list_worlds();
+        let logo_img = egui::ColorImage::from_rgba_unmultiplied([128, 128], APP_ICON_RGBA);
+        let logo_tex = Some(cc.egui_ctx.load_texture(
+            "planetaria_logo",
+            logo_img,
+            egui::TextureOptions::LINEAR,
+        ));
 
         Self {
             screen: AppScreen::MainMenu,
@@ -315,6 +325,7 @@ impl PlanetariaApp {
             search_query: String::new(),
             menu_error: None,
             update_status,
+            logo_tex,
             draft_config: PlanetConfig::default(),
             draft_resolution: 128,
             sim_job: None,
@@ -466,14 +477,18 @@ impl PlanetariaApp {
     fn draw_brand_header(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
-            let p = ui.painter_at(rect);
-            p.circle_filled(rect.center(), 17.0, TEAL_FILL);
-            p.circle_stroke(rect.center(), 17.0, egui::Stroke::new(2.0_f32, TEAL_BORDER));
-            p.circle_filled(
-                rect.center() + egui::vec2(-4.0, -4.0),
-                2.2,
-                egui::Color32::WHITE,
-            );
+            if let Some(tex) = &self.logo_tex {
+                ui.painter_at(rect).image(
+                    tex.id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            } else {
+                let p = ui.painter_at(rect);
+                p.circle_filled(rect.center(), 17.0, TEAL_FILL);
+                p.circle_stroke(rect.center(), 17.0, egui::Stroke::new(2.0_f32, TEAL_BORDER));
+            }
 
             egui::Frame::none()
                 .fill(TEAL_FILL)
@@ -994,269 +1009,339 @@ impl PlanetariaApp {
 
                         let prev_spacing = ui.style().spacing.clone();
                         let prev_visuals = ui.style().visuals.clone();
-                        let col_w = (full_size.x - 72.0) * 0.5;
-                        ui.style_mut().spacing.slider_width = (col_w - 190.0).max(260.0);
-                        ui.style_mut().spacing.interact_size.y = 30.0;
-                        ui.style_mut().spacing.item_spacing.y = 12.0;
+                        ui.style_mut().spacing.interact_size.y = 28.0;
+                        ui.style_mut().spacing.item_spacing.y = 10.0;
                         ui.style_mut().visuals.selection.bg_fill = TEAL_FILL;
                         ui.style_mut().visuals.widgets.inactive.bg_fill = BG_SEARCH;
                         ui.style_mut().visuals.widgets.active.bg_fill = TEAL_BORDER;
 
                         ui.columns(2, |cols| {
-                            cols[0].label(
-                                egui::RichText::new("PLANETARY FORMATION PARAMETERS")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(TEAL_BORDER),
-                            );
-                            cols[0].add_space(8.0);
+                            let left_max = (cols[0].available_width() - 14.0).max(260.0);
+                            let right_max = (cols[1].available_width() - 8.0).max(260.0);
+                            let label_w = 158.0_f32.min(left_max * 0.36);
+                            let slider_w = (left_max - label_w - 86.0).max(110.0);
 
-                            cols[0].horizontal(|ui| {
-                                ui.label(egui::RichText::new("Planet Name:").size(14.0));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.draft_config.name)
-                                        .desired_width(240.0)
-                                        .font(egui::TextStyle::Body),
-                                );
-                            });
+                            egui::ScrollArea::vertical()
+                                .id_salt("wizard_left_scroll")
+                                .show(&mut cols[0], |ui| {
+                                    ui.set_max_width(left_max);
+                                    ui.style_mut().spacing.slider_width = slider_w;
 
-                            cols[0].horizontal(|ui| {
-                                ui.label(egui::RichText::new("Archetype:").size(14.0));
-                                egui::ComboBox::from_id_salt("wizard_arch")
-                                    .selected_text(self.draft_config.archetype.label())
-                                    .width(260.0)
-                                    .show_ui(ui, |ui| {
-                                        for arch in PlanetArchetype::ALL {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.draft_config.archetype,
-                                                    arch,
-                                                    arch.label(),
-                                                )
-                                                .changed()
-                                            {
-                                                let seed = self.draft_config.seed;
-                                                let name = self.draft_config.name.clone();
-                                                let notes = self.draft_config.notes.clone();
-                                                self.draft_config = PlanetConfig::preset(arch, seed);
-                                                let is_default_name = matches!(
-                                                    name.as_str(),
-                                                    "" | "Terra Nova"
-                                                        | "Kepler Prime"
-                                                        | "Ares Minor"
-                                                        | "Pelagia"
-                                                        | "Cryos"
-                                                        | "Aurelia Major"
-                                                );
-                                                if !is_default_name {
-                                                    self.draft_config.name = name;
-                                                }
-                                                self.draft_config.notes = notes;
-                                            }
-                                        }
+                                    ui.label(
+                                        egui::RichText::new("PLANETARY FORMATION PARAMETERS")
+                                            .size(13.0)
+                                            .strong()
+                                            .color(TEAL_BORDER),
+                                    );
+                                    ui.add_space(6.0);
+
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized(
+                                            [label_w, 24.0],
+                                            egui::Label::new(
+                                                egui::RichText::new("Planet Name:").size(13.5),
+                                            ),
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.draft_config.name,
+                                            )
+                                            .desired_width((left_max - label_w - 16.0).max(140.0))
+                                            .font(egui::TextStyle::Body),
+                                        );
                                     });
-                            });
 
-                            if self.draft_config.archetype == PlanetArchetype::OceanWorld {
-                                cols[0].label(
-                                    egui::RichText::new(
-                                        "Pure Ocean World: 100% water (0% land) so you can sculpt continents freely.",
-                                    )
-                                    .size(12.0)
-                                    .color(TEAL_BORDER),
-                                );
-                            }
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized(
+                                            [label_w, 24.0],
+                                            egui::Label::new(
+                                                egui::RichText::new("Archetype:").size(13.5),
+                                            ),
+                                        );
+                                        egui::ComboBox::from_id_salt("wizard_arch")
+                                            .selected_text(self.draft_config.archetype.label())
+                                            .width((left_max - label_w - 16.0).max(140.0))
+                                            .show_ui(ui, |ui| {
+                                                for arch in PlanetArchetype::ALL {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut self.draft_config.archetype,
+                                                            arch,
+                                                            arch.label(),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        let seed = self.draft_config.seed;
+                                                        let name = self.draft_config.name.clone();
+                                                        let notes = self.draft_config.notes.clone();
+                                                        self.draft_config =
+                                                            PlanetConfig::preset(arch, seed);
+                                                        let is_default_name = matches!(
+                                                            name.as_str(),
+                                                            "" | "Terra Nova"
+                                                                | "Kepler Prime"
+                                                                | "Ares Minor"
+                                                                | "Pelagia"
+                                                                | "Cryos"
+                                                                | "Aurelia Major"
+                                                        );
+                                                        if !is_default_name {
+                                                            self.draft_config.name = name;
+                                                        }
+                                                        self.draft_config.notes = notes;
+                                                    }
+                                                }
+                                            });
+                                    });
 
-                            cols[0].add_space(6.0);
-                            cols[0].add(
-                                egui::Slider::new(
-                                    &mut self.draft_config.radius_km,
-                                    1500.0..=70000.0,
-                                )
-                                .logarithmic(true)
-                                .text("Radius (km)"),
-                            );
-                            cols[0].add(
-                                egui::Slider::new(
-                                    &mut self.draft_config.core_mass_fraction,
-                                    0.05..=0.70,
-                                )
-                                .text("Core Mass Fraction"),
-                            );
-                            cols[0].add(
-                                egui::Slider::new(
-                                    &mut self.draft_config.internal_heat_norm,
-                                    0.1..=2.5,
-                                )
-                                .text("Internal Heat"),
-                            );
-                            cols[0].add(
-                                egui::Slider::new(&mut self.draft_config.plate_count, 4..=36)
-                                    .text("Tectonic Plates"),
-                            );
-                            cols[0].add(
-                                egui::Slider::new(
-                                    &mut self.draft_config.continental_fraction,
-                                    0.0..=0.80,
-                                )
-                                .text("Continental Crust %"),
-                            );
-                            cols[0].add(
-                                egui::Slider::new(
-                                    &mut self.draft_config.water_coverage_target,
-                                    0.0..=1.0,
-                                )
-                                .text("Ocean Coverage (1.0 = Ocean World)"),
-                            );
+                                    if self.draft_config.archetype == PlanetArchetype::OceanWorld {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Pure Ocean World: 100% water (0% land) so you can sculpt continents freely.",
+                                            )
+                                            .size(12.0)
+                                            .color(TEAL_BORDER),
+                                        );
+                                    }
 
-                            cols[0].horizontal(|ui| {
-                                ui.label(egui::RichText::new("World Seed:").size(14.0));
-                                ui.add(egui::DragValue::new(&mut self.draft_config.seed));
-                                if ui.button("Randomize").clicked() {
-                                    self.draft_config.seed =
-                                        self.draft_config.seed.wrapping_add(137);
-                                }
-                                ui.add_space(12.0);
-                                ui.label("Grid:");
-                                ui.selectable_value(&mut self.draft_resolution, 96, "96");
-                                ui.selectable_value(&mut self.draft_resolution, 128, "128");
-                            });
+                                    ui.add_space(4.0);
+                                    let row = |ui: &mut egui::Ui,
+                                               name: &str,
+                                               slider: egui::Slider<'_>| {
+                                        ui.horizontal(|ui| {
+                                            ui.add_sized(
+                                                [label_w, 24.0],
+                                                egui::Label::new(
+                                                    egui::RichText::new(name)
+                                                        .size(13.0)
+                                                        .color(TEXT_LIGHT),
+                                                ),
+                                            );
+                                            ui.add(slider);
+                                        });
+                                    };
+                                    row(
+                                        ui,
+                                        "Radius (km)",
+                                        egui::Slider::new(
+                                            &mut self.draft_config.radius_km,
+                                            1500.0..=70000.0,
+                                        )
+                                        .logarithmic(true),
+                                    );
+                                    row(
+                                        ui,
+                                        "Core Mass Fraction",
+                                        egui::Slider::new(
+                                            &mut self.draft_config.core_mass_fraction,
+                                            0.05..=0.70,
+                                        ),
+                                    );
+                                    row(
+                                        ui,
+                                        "Internal Heat",
+                                        egui::Slider::new(
+                                            &mut self.draft_config.internal_heat_norm,
+                                            0.1..=2.5,
+                                        ),
+                                    );
+                                    row(
+                                        ui,
+                                        "Tectonic Plates",
+                                        egui::Slider::new(
+                                            &mut self.draft_config.plate_count,
+                                            4..=36,
+                                        ),
+                                    );
+                                    row(
+                                        ui,
+                                        "Continental Crust %",
+                                        egui::Slider::new(
+                                            &mut self.draft_config.continental_fraction,
+                                            0.0..=0.80,
+                                        ),
+                                    );
+                                    row(
+                                        ui,
+                                        "Ocean Coverage",
+                                        egui::Slider::new(
+                                            &mut self.draft_config.water_coverage_target,
+                                            0.0..=1.0,
+                                        ),
+                                    );
 
-                            cols[0].add_space(12.0);
-                            cols[0].label(
-                                egui::RichText::new("WORLD BUILDING NOTES & LORE")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(TEAL_BORDER),
-                            );
-                            cols[0].add_space(4.0);
-                            cols[0].add(
-                                egui::TextEdit::multiline(&mut self.draft_config.notes)
-                                    .hint_text("Write lore, geological history, tectonic notes, or worldbuilding goals for this planet...")
-                                    .desired_rows(11)
-                                    .desired_width(f32::INFINITY),
-                            );
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized(
+                                            [label_w, 24.0],
+                                            egui::Label::new(
+                                                egui::RichText::new("World Seed:").size(13.5),
+                                            ),
+                                        );
+                                        ui.add(egui::DragValue::new(&mut self.draft_config.seed));
+                                        if ui.button("Randomize").clicked() {
+                                            self.draft_config.seed =
+                                                self.draft_config.seed.wrapping_add(137);
+                                        }
+                                        ui.add_space(10.0);
+                                        ui.label("Grid:");
+                                        ui.selectable_value(&mut self.draft_resolution, 96, "96");
+                                        ui.selectable_value(&mut self.draft_resolution, 128, "128");
+                                    });
 
-                            // RIGHT COLUMN: Interior Cross-Section Diagram + Geophysics + CTA
-                            cols[1].label(
-                                egui::RichText::new("INTERIOR DIFFERENTIATION & GEOPHYSICS")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(TEAL_BORDER),
-                            );
-                            cols[1].add_space(8.0);
-
-                            let (diag_rect, _) = cols[1].allocate_exact_size(
-                                egui::vec2(cols[1].available_width(), 280.0),
-                                egui::Sense::hover(),
-                            );
-                            let dp = cols[1].painter_at(diag_rect);
-                            dp.rect_filled(diag_rect, 12.0, BG_SEARCH);
-                            let center = diag_rect.center() + egui::vec2(-85.0, 0.0);
-                            let outer_r = 108.0_f32;
-                            let core_ratio = (preview.core_radius_km
-                                / self.draft_config.radius_km.max(1.0))
-                            .clamp(0.15, 0.85) as f32;
-
-                            let atmo_col = match self.draft_config.archetype {
-                                PlanetArchetype::SubEarth => {
-                                    egui::Color32::from_rgba_unmultiplied(210, 110, 60, 75)
-                                }
-                                PlanetArchetype::GasGiant => {
-                                    egui::Color32::from_rgba_unmultiplied(220, 175, 110, 80)
-                                }
-                                _ => egui::Color32::from_rgba_unmultiplied(70, 155, 235, 80),
-                            };
-                            dp.circle_filled(center, outer_r + 7.0, atmo_col);
-                            dp.circle_filled(center, outer_r, TEAL_FILL);
-                            dp.circle_filled(
-                                center,
-                                outer_r * 0.94,
-                                egui::Color32::from_rgb(156, 62, 34),
-                            );
-                            dp.circle_filled(
-                                center,
-                                outer_r * core_ratio,
-                                if preview.has_liquid_outer_core {
-                                    egui::Color32::from_rgb(235, 145, 45)
-                                } else {
-                                    egui::Color32::from_rgb(130, 115, 105)
-                                },
-                            );
-                            dp.circle_filled(
-                                center,
-                                outer_r * core_ratio * 0.48,
-                                egui::Color32::from_rgb(252, 224, 142),
-                            );
-
-                            let lx = center.x + outer_r + 24.0;
-                            let mut ly = diag_rect.top() + 56.0;
-                            for (col, txt) in [
-                                (egui::Color32::from_rgb(252, 224, 142), "Solid Inner Core"),
-                                (egui::Color32::from_rgb(235, 145, 45), "Liquid Outer Core"),
-                                (egui::Color32::from_rgb(156, 62, 34), "Silicate Mantle"),
-                                (TEAL_FILL, "Crust & Oceans"),
-                            ] {
-                                dp.circle_filled(egui::pos2(lx, ly), 6.0, col);
-                                dp.text(
-                                    egui::pos2(lx + 14.0, ly),
-                                    egui::Align2::LEFT_CENTER,
-                                    txt,
-                                    egui::FontId::proportional(13.0),
-                                    TEXT_LIGHT,
-                                );
-                                ly += 36.0;
-                            }
-
-                            cols[1].add_space(12.0);
-                            egui::Frame::none()
-                                .fill(BG_SEARCH)
-                                .rounding(10.0)
-                                .inner_margin(16.0)
-                                .show(&mut cols[1], |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    ui.label(format!(
-                                        "Surface Gravity:  {:.2} m/s^2  ({:.2} g)",
-                                        preview.surface_gravity_ms2,
-                                        preview.surface_gravity_ms2 / 9.81
-                                    ));
-                                    ui.label(format!(
-                                        "Mean Density:  {:.2} g/cm^3   |   Escape Vel: {:.2} km/s",
-                                        preview.mean_density_g_cm3, preview.escape_velocity_kms
-                                    ));
-                                    ui.label(format!(
-                                        "Metallic Core:  {:.0} km   |   Mantle: {:.0} km",
-                                        preview.core_radius_km, preview.mantle_thickness_km
-                                    ));
-                                    ui.label(format!(
-                                        "Tectonic Regime:  {}",
-                                        preview.tectonic_regime.label()
-                                    ));
-                                    ui.label(format!(
-                                        "Magnetosphere:  {}   |   Max Relief: +/-{:.1} km",
-                                        if preview.has_magnetosphere {
-                                            "Active Dynamo"
-                                        } else {
-                                            "None"
-                                        },
-                                        preview.max_relief_km * 0.5
-                                    ));
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        egui::RichText::new("WORLD BUILDING NOTES & LORE")
+                                            .size(13.0)
+                                            .strong()
+                                            .color(TEAL_BORDER),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut self.draft_config.notes)
+                                            .hint_text("Write lore, geological history, tectonic notes, or worldbuilding goals for this planet...")
+                                            .desired_rows(9)
+                                            .desired_width((left_max - 12.0).max(200.0)),
+                                    );
                                 });
 
-                            cols[1].add_space(18.0);
-                            let go_btn = egui::Button::new(
-                                egui::RichText::new("Run Planetary Formation Simulation")
-                                    .size(17.0)
-                                    .color(TEXT_LIGHT),
-                            )
-                            .fill(TEAL_FILL)
-                            .stroke(egui::Stroke::new(2.0_f32, TEAL_BORDER))
-                            .rounding(10.0)
-                            .min_size(egui::vec2(cols[1].available_width(), 54.0));
+                            // RIGHT COLUMN: Interior Cross-Section Diagram + Geophysics + CTA
+                            egui::ScrollArea::vertical()
+                                .id_salt("wizard_right_scroll")
+                                .show(&mut cols[1], |ui| {
+                                    ui.set_max_width(right_max);
 
-                            if cols[1].add(go_btn).clicked() {
-                                self.start_simulation_job();
-                            }
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "INTERIOR DIFFERENTIATION & GEOPHYSICS",
+                                        )
+                                        .size(13.0)
+                                        .strong()
+                                        .color(TEAL_BORDER),
+                                    );
+                                    ui.add_space(6.0);
+
+                                    let (diag_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(right_max, 260.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let dp = ui.painter_at(diag_rect);
+                                    dp.rect_filled(diag_rect, 12.0, BG_SEARCH);
+                                    let center = diag_rect.center() + egui::vec2(-78.0, 0.0);
+                                    let outer_r = (diag_rect.height() * 0.39).min(104.0);
+                                    let core_ratio = (preview.core_radius_km
+                                        / self.draft_config.radius_km.max(1.0))
+                                    .clamp(0.15, 0.85) as f32;
+
+                                    let atmo_col = match self.draft_config.archetype {
+                                        PlanetArchetype::SubEarth => {
+                                            egui::Color32::from_rgba_unmultiplied(210, 110, 60, 75)
+                                        }
+                                        PlanetArchetype::GasGiant => {
+                                            egui::Color32::from_rgba_unmultiplied(220, 175, 110, 80)
+                                        }
+                                        _ => {
+                                            egui::Color32::from_rgba_unmultiplied(70, 155, 235, 80)
+                                        }
+                                    };
+                                    dp.circle_filled(center, outer_r + 7.0, atmo_col);
+                                    dp.circle_filled(center, outer_r, TEAL_FILL);
+                                    dp.circle_filled(
+                                        center,
+                                        outer_r * 0.94,
+                                        egui::Color32::from_rgb(156, 62, 34),
+                                    );
+                                    dp.circle_filled(
+                                        center,
+                                        outer_r * core_ratio,
+                                        if preview.has_liquid_outer_core {
+                                            egui::Color32::from_rgb(235, 145, 45)
+                                        } else {
+                                            egui::Color32::from_rgb(130, 115, 105)
+                                        },
+                                    );
+                                    dp.circle_filled(
+                                        center,
+                                        outer_r * core_ratio * 0.48,
+                                        egui::Color32::from_rgb(252, 224, 142),
+                                    );
+
+                                    let lx = center.x + outer_r + 22.0;
+                                    let mut ly = diag_rect.top() + 52.0;
+                                    for (col, txt) in [
+                                        (
+                                            egui::Color32::from_rgb(252, 224, 142),
+                                            "Solid Inner Core",
+                                        ),
+                                        (
+                                            egui::Color32::from_rgb(235, 145, 45),
+                                            "Liquid Outer Core",
+                                        ),
+                                        (egui::Color32::from_rgb(156, 62, 34), "Silicate Mantle"),
+                                        (TEAL_FILL, "Crust & Oceans"),
+                                    ] {
+                                        dp.circle_filled(egui::pos2(lx, ly), 6.0, col);
+                                        dp.text(
+                                            egui::pos2(lx + 14.0, ly),
+                                            egui::Align2::LEFT_CENTER,
+                                            txt,
+                                            egui::FontId::proportional(13.0),
+                                            TEXT_LIGHT,
+                                        );
+                                        ly += 34.0;
+                                    }
+
+                                    ui.add_space(10.0);
+                                    egui::Frame::none()
+                                        .fill(BG_SEARCH)
+                                        .rounding(10.0)
+                                        .inner_margin(16.0)
+                                        .show(ui, |ui| {
+                                            ui.set_width((right_max - 32.0).max(200.0));
+                                            ui.label(format!(
+                                                "Surface Gravity:  {:.2} m/s^2  ({:.2} g)",
+                                                preview.surface_gravity_ms2,
+                                                preview.surface_gravity_ms2 / 9.81
+                                            ));
+                                            ui.label(format!(
+                                                "Mean Density:  {:.2} g/cm^3   |   Escape Vel: {:.2} km/s",
+                                                preview.mean_density_g_cm3,
+                                                preview.escape_velocity_kms
+                                            ));
+                                            ui.label(format!(
+                                                "Metallic Core:  {:.0} km   |   Mantle: {:.0} km",
+                                                preview.core_radius_km,
+                                                preview.mantle_thickness_km
+                                            ));
+                                            ui.label(format!(
+                                                "Tectonic Regime:  {}",
+                                                preview.tectonic_regime.label()
+                                            ));
+                                            ui.label(format!(
+                                                "Magnetosphere:  {}   |   Max Relief: +/-{:.1} km",
+                                                if preview.has_magnetosphere {
+                                                    "Active Dynamo"
+                                                } else {
+                                                    "None"
+                                                },
+                                                preview.max_relief_km * 0.5
+                                            ));
+                                        });
+
+                                    ui.add_space(14.0);
+                                    let go_btn = egui::Button::new(
+                                        egui::RichText::new("Run Planetary Formation Simulation")
+                                            .size(16.5)
+                                            .color(TEXT_LIGHT),
+                                    )
+                                    .fill(TEAL_FILL)
+                                    .stroke(egui::Stroke::new(2.0_f32, TEAL_BORDER))
+                                    .rounding(10.0)
+                                    .min_size(egui::vec2(right_max, 52.0));
+
+                                    if ui.add(go_btn).clicked() {
+                                        self.start_simulation_job();
+                                    }
+                                });
                         });
 
                         ui.style_mut().spacing = prev_spacing;
@@ -1649,7 +1734,10 @@ impl PlanetariaApp {
                     } else if self.tool == EditorTool::RefineSector {
                         ui.label(
                             egui::RichText::new(
-                                "Click any region on the globe to unlock a 64x64 localized high-detail sector.",
+                                format!(
+                                    "Click any square region tile on the globe to synthesize {}x{} coastal bays, gullies & alpine ridges inside that tile.",
+                                    LOCAL_SECTOR_RES, LOCAL_SECTOR_RES
+                                ),
                             )
                             .size(12.5)
                             .color(TEXT_MUTED),
@@ -1684,7 +1772,12 @@ impl PlanetariaApp {
                         ui.label(format!("Plates: {}", active.world.plates.len()));
                         ui.label(format!(
                             "Refined Sectors: {}",
-                            active.world.local_sectors.len()
+                            active
+                                .world
+                                .local_sectors
+                                .keys()
+                                .filter(|s| s.lod == LOCAL_SECTOR_LOD)
+                                .count()
                         ));
 
                         ui.add_space(12.0);
@@ -1911,8 +2004,8 @@ impl PlanetariaApp {
                             active.dirty = true;
                             world_edited = true;
                             self.status_toast = Some(format!(
-                                "Refined sector {:?} ({}, {}) to 64x64 local detail",
-                                sid.face, sid.x, sid.y
+                                "Refined tile ({}, {}) to {}x{} local detail",
+                                sid.x, sid.y, LOCAL_SECTOR_RES, LOCAL_SECTOR_RES
                             ));
                         }
                     } else if self.tool == EditorTool::Measure {
@@ -1991,28 +2084,51 @@ impl PlanetariaApp {
                     ))
                 };
 
-                // 3. Highlight Refined Local Sectors when RefineSector tool is active
+                // 3. Highlight Refined & Hovered Quasi-Square Tiles when RefineSector tool is active
                 if self.tool == EditorTool::RefineSector {
                     if let Some(active) = &self.active {
-                        for sid in active.world.local_sectors.keys() {
-                            let (u0, u1, v0, v1) = tile_uv_bounds(*sid);
-                            let corners = [(u0, v0), (u1, v0), (u1, v1), (u0, v1), (u0, v0)];
+                        let draw_sector_box = |sid: planetaria_core::TileId, stroke: egui::Stroke| {
+                            let (lat0, lat1, lon0, lon1) = sector_lat_lon_bounds(sid);
+                            let segs = 6usize;
+                            let mut ring = Vec::with_capacity(segs * 4 + 1);
+                            for k in 0..segs {
+                                let t = k as f64 / segs as f64;
+                                ring.push(lat_lon_to_sphere(lat0, lon0 + (lon1 - lon0) * t));
+                            }
+                            for k in 0..segs {
+                                let t = k as f64 / segs as f64;
+                                ring.push(lat_lon_to_sphere(lat0 + (lat1 - lat0) * t, lon1));
+                            }
+                            for k in 0..segs {
+                                let t = k as f64 / segs as f64;
+                                ring.push(lat_lon_to_sphere(lat1, lon1 - (lon1 - lon0) * t));
+                            }
+                            for k in 0..=segs {
+                                let t = k as f64 / segs as f64;
+                                ring.push(lat_lon_to_sphere(lat1 - (lat1 - lat0) * t, lon0));
+                            }
                             let mut prev: Option<egui::Pos2> = None;
-                            for (cu, cv) in corners {
-                                let d = face_uv_to_sphere(sid.face, cu, cv);
+                            for d in ring {
                                 let p = Vec3::new(d.x as f32, d.y as f32, d.z as f32);
                                 if let Some(sp) = project_visible(p) {
                                     if let Some(pp) = prev {
-                                        painter.line_segment(
-                                            [pp, sp],
-                                            egui::Stroke::new(1.8_f32, TEAL_BORDER),
-                                        );
+                                        painter.line_segment([pp, sp], stroke);
                                     }
                                     prev = Some(sp);
                                 } else {
                                     prev = None;
                                 }
                             }
+                        };
+
+                        for &sid in active.world.local_sectors.keys() {
+                            if sid.lod == LOCAL_SECTOR_LOD {
+                                draw_sector_box(sid, egui::Stroke::new(1.5_f32, TEAL_BORDER));
+                            }
+                        }
+                        if let Some(hit) = pointer_dir {
+                            let hover_sid = TectonicWorld::dir_to_sector_id(hit);
+                            draw_sector_box(hover_sid, egui::Stroke::new(2.0_f32, GOLD_ACCENT));
                         }
                     }
                 }
@@ -2332,10 +2448,16 @@ impl eframe::App for PlanetariaApp {
 
 fn main() -> eframe::Result<()> {
     cleanup_old_exe();
+    let app_icon = egui::IconData {
+        rgba: APP_ICON_RGBA.to_vec(),
+        width: 128,
+        height: 128,
+    };
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_title("Planetaria")
+            .with_icon(std::sync::Arc::new(app_icon))
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([920.0, 600.0]),
         ..Default::default()

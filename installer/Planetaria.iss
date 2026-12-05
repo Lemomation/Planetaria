@@ -1,11 +1,13 @@
 [Setup]
 AppId={{8D6E4A29-9F42-4B7E-A71C-3E5B9A1D4E02}
 AppName=Planetaria
-AppVersion=0.7.0
+AppVersion=0.8.0
 AppPublisher=Lemomation
 AppPublisherURL=https://github.com/Lemomation/Planetaria
 DefaultDirName={autopf}\Planetaria
 DefaultGroupName=Planetaria
+SetupIconFile=..\assets\planetaria.ico
+UninstallDisplayIcon={app}\Planetaria.exe
 PrivilegesRequired=lowest
 CloseApplications=yes
 RestartApplications=yes

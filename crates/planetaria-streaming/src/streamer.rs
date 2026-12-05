@@ -1,12 +1,11 @@
 use glam::DVec3;
 use planetaria_core::{face_uv_to_sphere, CubeFace, PlanetArchetype, TileId};
-use planetaria_tectonics::noise::{fbm_3d, ridged_fbm_3d};
 use planetaria_tectonics::{BoundaryKind, CrustType, TectonicWorld};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
-pub const TILE_TEX_SIZE: usize = 64;
+pub const TILE_TEX_SIZE: usize = 96;
 pub const TILE_MESH_GRID: usize = 17;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,8 +328,8 @@ impl TileStreamer {
     }
 }
 
-/// Synthesizes a coastline-stable tile texture & elevation grid by preserving macro coastlines
-/// across LOD transitions while layering fine inland/ridge detail at higher zoom.
+/// Synthesizes a clean cartographic tile texture & elevation grid directly from the world's
+/// C2 B-spline surface plus ONLY user-clicked fine-detail sectors, with directional hillshading.
 pub fn synthesize_tile(
     world: &TectonicWorld,
     id: TileId,
@@ -338,60 +337,80 @@ pub fn synthesize_tile(
     generation: u64,
 ) -> TilePayload {
     let (u0, u1, v0, v1) = tile_uv_bounds(id);
-    let mut rgba = Vec::with_capacity(TILE_TEX_SIZE * TILE_TEX_SIZE * 4);
-    let seed = world.config.seed;
+    let n_tex = TILE_TEX_SIZE;
     let is_fluid = world.config.archetype == PlanetArchetype::GasGiant;
 
-    for py in 0..TILE_TEX_SIZE {
-        let tv = (py as f64 + 0.5) / TILE_TEX_SIZE as f64;
+    let mut samples = Vec::with_capacity(n_tex * n_tex);
+    for py in 0..n_tex {
+        let tv = (py as f64 + 0.5) / n_tex as f64;
         let v = v0 + (v1 - v0) * tv;
-        for px in 0..TILE_TEX_SIZE {
-            let tu = (px as f64 + 0.5) / TILE_TEX_SIZE as f64;
+        for px in 0..n_tex {
+            let tu = (px as f64 + 0.5) / n_tex as f64;
             let u = u0 + (u1 - u0) * tu;
             let dir = face_uv_to_sphere(id.face, u, v);
-
-            let (base_elev, stress, water_flow) = world.sample_bicubic_or_smooth(dir);
+            let (elev_km, stress, water_flow) = world.sample_bicubic_or_smooth(dir);
             let cell = world.sample(dir);
+            samples.push((elev_km, stress, water_flow, cell.plate_id, cell.crust_type, cell.boundary));
+        }
+    }
 
-            // Preserve solid cohesive landmasses & coastlines across all LODs:
-            // micro-detail fades smoothly to 0 near coastlines/lowlands and never breaks continents into islands.
-            let elev_km = if is_fluid {
-                base_elev
-            } else {
-                let inland_mask = (base_elev.abs() / 1.35).clamp(0.0, 1.0) as f64;
-                let detail = fbm_3d(dir * 22.0, seed + 401, 3) * 0.18
-                    + (ridged_fbm_3d(dir * 48.0, seed + 809, 3) - 0.35)
-                        * 0.32
-                        * stress.max(0.0) as f64
-                    + if id.lod >= 4 {
-                        fbm_3d(dir * 120.0, seed + 1201, 3) * 0.06
-                    } else {
-                        0.0
-                    };
-                let mut e = base_elev + (detail * inland_mask) as f32;
-                if base_elev >= 0.0 && e < 0.02 {
-                    e = base_elev.max(0.02);
-                } else if base_elev < 0.0 && e >= 0.0 {
-                    e = -0.02;
-                }
-                e
-            };
+    // Approximate km per texel for scale-consistent hillshade across LODs
+    let approx_tile_km = (world.config.radius_km * 1.57) / ((1u32 << id.lod) as f64);
+    let texel_km = (approx_tile_km / n_tex as f64).max(0.5) as f32;
 
-            let rgb = match mode {
+    let mut rgba = Vec::with_capacity(n_tex * n_tex * 4);
+    for py in 0..n_tex {
+        let ym = py.saturating_sub(1);
+        let yp = (py + 1).min(n_tex - 1);
+        for px in 0..n_tex {
+            let xm = px.saturating_sub(1);
+            let xp = (px + 1).min(n_tex - 1);
+            let idx = py * n_tex + px;
+            let (elev_km, stress, water_flow, plate_id, crust_type, boundary) = samples[idx];
+
+            let h_l = samples[py * n_tex + xm].0;
+            let h_r = samples[py * n_tex + xp].0;
+            let h_d = samples[ym * n_tex + px].0;
+            let h_u = samples[yp * n_tex + px].0;
+
+            let is_shoreline = !is_fluid
+                && ((elev_km >= 0.0 && (h_l < 0.0 || h_r < 0.0 || h_d < 0.0 || h_u < 0.0))
+                    || (elev_km < 0.0 && (h_l >= 0.0 || h_r >= 0.0 || h_d >= 0.0 || h_u >= 0.0)));
+
+            let mut rgb = match mode {
                 TileColorMode::Terrain => {
-                    tile_terrain_color(world.config.archetype, cell.crust_type, elev_km, water_flow)
+                    let mut c = tile_terrain_color(
+                        world.config.archetype,
+                        crust_type,
+                        elev_km,
+                        water_flow,
+                    );
+                    if !is_fluid && elev_km > 0.0 {
+                        let gx = (h_r - h_l) / (2.0 * texel_km);
+                        let gy = (h_u - h_d) / (2.0 * texel_km);
+                        let light = (1.0 + (-gx * 0.7 + gy * 0.7) * 5.2).clamp(0.62, 1.32);
+                        c = [c[0] * light, c[1] * light, c[2] * light];
+                    }
+                    if is_shoreline {
+                        c = [c[0] * 0.72 + 0.06, c[1] * 0.78 + 0.08, c[2] * 0.82 + 0.08];
+                    }
+                    c
                 }
                 TileColorMode::Plates => {
-                    let c = world.plates[cell.plate_id as usize].color;
+                    let c = world.plates[plate_id as usize].color;
                     [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]
                 }
-                TileColorMode::Stress => tile_stress_color(cell.boundary, stress),
+                TileColorMode::Stress => tile_stress_color(boundary, stress),
             };
 
+            rgb[0] = rgb[0].clamp(0.0, 1.0);
+            rgb[1] = rgb[1].clamp(0.0, 1.0);
+            rgb[2] = rgb[2].clamp(0.0, 1.0);
+
             let elev_byte = (((elev_km + 10.0) / 20.0).clamp(0.0, 1.0) * 255.0) as u8;
-            rgba.push((rgb[0].clamp(0.0, 1.0) * 255.0) as u8);
-            rgba.push((rgb[1].clamp(0.0, 1.0) * 255.0) as u8);
-            rgba.push((rgb[2].clamp(0.0, 1.0) * 255.0) as u8);
+            rgba.push((rgb[0] * 255.0) as u8);
+            rgba.push((rgb[1] * 255.0) as u8);
+            rgba.push((rgb[2] * 255.0) as u8);
             rgba.push(elev_byte);
         }
     }
@@ -431,8 +450,12 @@ fn tile_terrain_color(
     }
 
     if elev_km < 0.0 {
+        if elev_km > -0.45 {
+            let t = (1.0 + elev_km / 0.45).clamp(0.0, 1.0);
+            return [0.10 + 0.12 * t, 0.34 + 0.20 * t, 0.54 + 0.16 * t];
+        }
         let t = (1.0 + elev_km / 6.5).clamp(0.0, 1.0);
-        return [0.04 + 0.13 * t, 0.13 + 0.33 * t, 0.31 + 0.40 * t];
+        return [0.04 + 0.07 * t, 0.13 + 0.21 * t, 0.30 + 0.24 * t];
     }
 
     let mut land = match archetype {
@@ -445,22 +468,22 @@ fn tile_terrain_color(
             [0.68 + 0.25 * t, 0.78 + 0.18 * t, 0.88 + 0.10 * t]
         }
         _ => {
-            if elev_km < 0.75 {
-                let t = (elev_km / 0.75).clamp(0.0, 1.0);
-                [0.20 + 0.14 * t, 0.44 + 0.06 * t, 0.20 - 0.02 * t]
-            } else if elev_km < 2.9 {
-                let t = ((elev_km - 0.75) / 2.15).clamp(0.0, 1.0);
-                [0.34 + 0.20 * t, 0.48 - 0.06 * t, 0.20 + 0.08 * t]
+            if elev_km < 0.65 {
+                let t = (elev_km / 0.65).clamp(0.0, 1.0);
+                [0.24 + 0.14 * t, 0.48 + 0.06 * t, 0.23 - 0.02 * t]
+            } else if elev_km < 2.6 {
+                let t = ((elev_km - 0.65) / 1.95).clamp(0.0, 1.0);
+                [0.38 + 0.22 * t, 0.52 - 0.08 * t, 0.22 + 0.10 * t]
             } else {
-                let t = ((elev_km - 2.9) / 3.8).clamp(0.0, 1.0);
-                [0.54 + 0.40 * t, 0.44 + 0.48 * t, 0.34 + 0.58 * t]
+                let t = ((elev_km - 2.6) / 3.6).clamp(0.0, 1.0);
+                [0.60 + 0.34 * t, 0.46 + 0.46 * t, 0.36 + 0.56 * t]
             }
         }
     };
 
     if water_flow > 0.05 {
-        let w = (water_flow * 0.92).clamp(0.0, 0.96);
-        let river_col = [0.12, 0.45, 0.74];
+        let w = (water_flow * 0.90).clamp(0.0, 0.94);
+        let river_col = [0.13, 0.46, 0.76];
         land = [
             land[0] * (1.0 - w) + river_col[0] * w,
             land[1] * (1.0 - w) + river_col[1] * w,

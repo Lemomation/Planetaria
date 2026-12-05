@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <clipPath id="inner-disc">
+      <circle cx="256" cy="256" r="204" />
+    </clipPath>
+    <clipPath id="upper-dome">
+      <ellipse cx="256" cy="178" rx="224" ry="198" />
+    </clipPath>
+  </defs>
+
+  <!-- Outermost teal rim + inner dark teal ring -->
+  <circle cx="256" cy="256" r="222" fill="#4598AC" />
+  <circle cx="256" cy="256" r="215" fill="#1C5668" />
+
+  <!-- Layered crescent and horizon oval -->
+  <g clip-path="url(#inner-disc)">
+    <circle cx="256" cy="256" r="204" fill="#A2ECFE" />
+    <ellipse cx="256" cy="178" rx="224" ry="198" fill="#1C5668" />
+    <g clip-path="url(#upper-dome)">
+      <ellipse cx="256" cy="248" rx="188" ry="128" fill="#2F7184" />
+    </g>
+  </g>
+
+  <!-- 4-pointed star -->
+  <polygon
+    points="256,169 266.5,201.5 299,212 266.5,222.5 256,255 245.5,222.5 213,212 245.5,201.5"
+    fill="#D0D7DB"
+  />
+</svg>

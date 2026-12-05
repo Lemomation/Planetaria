@@ -278,18 +278,20 @@ impl TileStreamer {
         let vc = 0.5 * (v0 + v1);
         let center = face_uv_to_sphere(id.face, uc, vc);
         let corner = face_uv_to_sphere(id.face, u0, v0);
-        let tile_radius = (corner - center).length();
 
+        // Exact spherical horizon culling: compare angular distance from camera ray vs horizon + tile angular radius
         let cam_dir = cam_pos.normalize();
-        let cam_dist = cam_pos.length().max(1.001);
-        let horizon_cos = (1.0 / cam_dist) - 0.10 - tile_radius;
-        if center.dot(cam_dir) < horizon_cos && id.lod > 0 {
+        let cam_dist = cam_pos.length().max(1.005);
+        let horizon_angle = (1.0 / cam_dist).clamp(-1.0, 1.0).acos();
+        let tile_ang = center.dot(corner).clamp(-1.0, 1.0).acos();
+        let center_ang = center.dot(cam_dir).clamp(-1.0, 1.0).acos();
+        if id.lod > 0 && center_ang > horizon_angle + tile_ang + 0.18 {
             return;
         }
 
-        let dist = (cam_pos - center).length().max(0.002);
+        let dist = (cam_pos - center).length().max(0.005);
         let chord = 1.45 / ((1u32 << id.lod) as f64);
-        let should_split = id.lod < self.max_lod && (chord / dist) > 0.36;
+        let should_split = id.lod < self.max_lod && (chord / dist) > 0.38;
 
         if should_split {
             let next_lod = id.lod + 1;
@@ -339,26 +341,26 @@ pub fn synthesize_tile(
             let (base_elev, stress, water_flow) = world.sample_bicubic_or_smooth(dir);
             let cell = world.sample(dir);
 
-            // Coastline-stable micro-detail: fades smoothly toward 0 right at the shoreline (`base_elev == 0`)
-            // and never flips the sign of `base_elev`, eliminating coastline shifting when zooming in!
+            // Preserve solid cohesive landmasses & coastlines across all LODs:
+            // micro-detail fades smoothly to 0 near coastlines/lowlands and never breaks continents into islands.
             let elev_km = if is_fluid {
                 base_elev
             } else {
-                let coast_damp = (base_elev.abs() / 0.40).clamp(0.0, 1.0) as f64;
-                let detail = fbm_3d(dir * 24.0, seed + 401, 3) * 0.26
-                    + (ridged_fbm_3d(dir * 54.0, seed + 809, 3) - 0.35)
-                        * 0.45
+                let inland_mask = (base_elev.abs() / 1.35).clamp(0.0, 1.0) as f64;
+                let detail = fbm_3d(dir * 22.0, seed + 401, 3) * 0.18
+                    + (ridged_fbm_3d(dir * 48.0, seed + 809, 3) - 0.35)
+                        * 0.32
                         * stress.max(0.0) as f64
-                    + if id.lod >= 3 {
-                        fbm_3d(dir * 140.0, seed + 1201, 3) * 0.08
+                    + if id.lod >= 4 {
+                        fbm_3d(dir * 120.0, seed + 1201, 3) * 0.06
                     } else {
                         0.0
                     };
-                let mut e = base_elev + (detail * coast_damp) as f32;
-                if base_elev >= 0.0 && e < 0.0 {
-                    e = 0.005;
+                let mut e = base_elev + (detail * inland_mask) as f32;
+                if base_elev >= 0.0 && e < 0.02 {
+                    e = base_elev.max(0.02);
                 } else if base_elev < 0.0 && e >= 0.0 {
-                    e = -0.005;
+                    e = -0.02;
                 }
                 e
             };

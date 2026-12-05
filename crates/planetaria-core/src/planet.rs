@@ -126,11 +126,11 @@ impl PlanetConfig {
                 archetype,
                 radius_km: 7100.0,
                 core_mass_fraction: 0.26,
-                water_coverage_target: 0.94,
+                water_coverage_target: 1.0,
                 internal_heat_norm: 1.2,
                 rotation_hours: 21.0,
                 plate_count: 14,
-                continental_fraction: 0.12,
+                continental_fraction: 0.0,
                 notes: String::new(),
             },
             PlanetArchetype::IceWorld => Self {

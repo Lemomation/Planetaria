@@ -195,7 +195,7 @@ impl PlanetariaApp {
             tool: EditorTool::Orbit,
             tools_expanded: true,
             show_grid: false,
-            brush_radius_deg: 8.0,
+            brush_radius_deg: 4.0,
             brush_strength: 0.55,
             brush_falloff: 1.5,
             prev_brush_dir: None,
@@ -734,9 +734,10 @@ impl PlanetariaApp {
                         // Stylized larger sliders for the creation studio
                         let prev_spacing = ui.style().spacing.clone();
                         let prev_visuals = ui.style().visuals.clone();
-                        ui.style_mut().spacing.slider_width = 290.0;
-                        ui.style_mut().spacing.interact_size.y = 28.0;
-                        ui.style_mut().spacing.item_spacing.y = 11.0;
+                        let col_w = (full_size.x - 72.0) * 0.5;
+                        ui.style_mut().spacing.slider_width = (col_w - 190.0).max(260.0);
+                        ui.style_mut().spacing.interact_size.y = 30.0;
+                        ui.style_mut().spacing.item_spacing.y = 12.0;
                         ui.style_mut().visuals.selection.bg_fill = TEAL_FILL;
                         ui.style_mut().visuals.widgets.inactive.bg_fill = BG_SEARCH;
                         ui.style_mut().visuals.widgets.active.bg_fill = TEAL_BORDER;
@@ -825,9 +826,9 @@ impl PlanetariaApp {
                             cols[0].add(
                                 egui::Slider::new(
                                     &mut self.draft_config.water_coverage_target,
-                                    0.0..=0.98,
+                                    0.0..=1.0,
                                 )
-                                .text("Ocean Coverage"),
+                                .text("Ocean Coverage (1.0 = Ocean World)"),
                             );
 
                             cols[0].horizontal(|ui| {
@@ -854,7 +855,7 @@ impl PlanetariaApp {
                             cols[0].add(
                                 egui::TextEdit::multiline(&mut self.draft_config.notes)
                                     .hint_text("Write lore, geological history, tectonic notes, or worldbuilding goals for this planet...")
-                                    .desired_rows(6)
+                                    .desired_rows(11)
                                     .desired_width(f32::INFINITY),
                             );
 
@@ -869,13 +870,13 @@ impl PlanetariaApp {
 
                             // Interactive Cross-Section Diagram
                             let (diag_rect, _) = cols[1].allocate_exact_size(
-                                egui::vec2(cols[1].available_width(), 220.0),
+                                egui::vec2(cols[1].available_width(), 280.0),
                                 egui::Sense::hover(),
                             );
                             let dp = cols[1].painter_at(diag_rect);
                             dp.rect_filled(diag_rect, 12.0, BG_SEARCH);
-                            let center = diag_rect.center() + egui::vec2(-70.0, 0.0);
-                            let outer_r = 86.0_f32;
+                            let center = diag_rect.center() + egui::vec2(-85.0, 0.0);
+                            let outer_r = 108.0_f32;
                             let core_ratio = (preview.core_radius_km
                                 / self.draft_config.radius_km.max(1.0))
                             .clamp(0.15, 0.85) as f32;
@@ -1133,13 +1134,16 @@ impl PlanetariaApp {
                     }
 
                     ui.add_space(10.0);
-                    if let Some(active) = &self.active {
-                        ui.label(
-                            egui::RichText::new(&active.world.config.name)
-                                .size(16.0)
-                                .strong()
-                                .color(TEXT_LIGHT),
+                    if let Some(active) = &mut self.active {
+                        let w_mut = Arc::make_mut(&mut active.world);
+                        let name_resp = ui.add(
+                            egui::TextEdit::singleline(&mut w_mut.config.name)
+                                .desired_width(170.0)
+                                .font(egui::FontId::proportional(15.0)),
                         );
+                        if name_resp.changed() {
+                            active.dirty = true;
+                        }
                         let badge = if active.dirty {
                             " • Unsaved"
                         } else {
@@ -1313,7 +1317,8 @@ impl PlanetariaApp {
                                 .color(TEXT_MUTED),
                         );
                         ui.add(
-                            egui::Slider::new(&mut self.brush_radius_deg, 1.5..=28.0)
+                            egui::Slider::new(&mut self.brush_radius_deg, 0.15..=20.0)
+                                .logarithmic(true)
                                 .text("Radius (°)"),
                         );
                         ui.add(
@@ -1431,19 +1436,24 @@ impl PlanetariaApp {
                 if response.hovered() {
                     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                     if scroll.abs() > 0.1 {
-                        let zoom_step = (self.zoom - 1.0).max(0.004) * 0.003;
-                        self.zoom = (self.zoom - scroll * zoom_step).clamp(1.004, 6.0);
+                        let zoom_step = (self.zoom - 1.0).max(0.015) * 0.003;
+                        self.zoom = (self.zoom - scroll * zoom_step).clamp(1.015, 6.0);
                     }
                 }
 
+                // Exact analytical perspective raycast (zero matrix-inversion Z ambiguity)
                 let pointer_dir = response.hover_pos().or(response.interact_pointer_pos()).and_then(
                     |pos| {
                         let ndc_x = ((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0;
                         let ndc_y = 1.0 - ((pos.y - rect.top()) / rect.height()) * 2.0;
-                        let inv_mvp = mvp.inverse();
-                        let near = inv_mvp.project_point3(Vec3::new(ndc_x, ndc_y, 0.0));
-                        let far = inv_mvp.project_point3(Vec3::new(ndc_x, ndc_y, 1.0));
-                        let ray_dir = (far - near).normalize();
+                        let forward = (-eye).normalize();
+                        let right = forward.cross(Vec3::Y).normalize();
+                        let up = right.cross(forward).normalize();
+                        let tan_half_fov = (45.0_f32.to_radians() * 0.5).tan();
+                        let ray_dir = (forward
+                            + right * (ndc_x * aspect * tan_half_fov)
+                            + up * (ndc_y * tan_half_fov))
+                            .normalize();
                         ray_sphere_intersect(
                             DVec3::new(eye.x as f64, eye.y as f64, eye.z as f64),
                             DVec3::new(ray_dir.x as f64, ray_dir.y as f64, ray_dir.z as f64),
@@ -1565,13 +1575,18 @@ impl PlanetariaApp {
                                 sid.face, sid.x, sid.y
                             ));
                         }
-                    } else if self.tool == EditorTool::Measure && response.clicked() {
-                        if let Some(hit) = pointer_dir {
-                            if self.measure_a.is_none() || self.measure_b.is_some() {
-                                self.measure_a = Some(hit);
-                                self.measure_b = None;
-                            } else {
-                                self.measure_b = Some(hit);
+                    } else if self.tool == EditorTool::Measure {
+                        if response.clicked_by(egui::PointerButton::Secondary) {
+                            self.measure_a = None;
+                            self.measure_b = None;
+                        } else if response.clicked_by(egui::PointerButton::Primary) {
+                            if let Some(hit) = pointer_dir {
+                                if self.measure_a.is_none() || self.measure_b.is_some() {
+                                    self.measure_a = Some(hit);
+                                    self.measure_b = None;
+                                } else {
+                                    self.measure_b = Some(hit);
+                                }
                             }
                         }
                     }

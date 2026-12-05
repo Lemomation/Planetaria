@@ -98,44 +98,53 @@ fn vs_tile(in: VsIn) -> VsOut {
 @fragment
 fn fs_tile(in: VsOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
-    let tex = textureSample(tile_tex, tile_sampler, in.uv);
+    // Keep texel centers inset by half-texel to eliminate tile border clamping seams
+    let safe_uv = clamp(in.uv, vec2<f32>(0.5 / 64.0), vec2<f32>(1.0 - 0.5 / 64.0));
+    let tex = textureSample(tile_tex, tile_sampler, safe_uv);
     let albedo = tex.rgb;
     let elev_norm = tex.a;
 
-    // Micro hillshade from height differences inside the 64x64 streamed tile
+    let is_terrain = u.atmo_color.w > 0.5;
+    let l = normalize(u.light_dir.xyz);
+    let v = normalize(u.cam_pos.xyz - in.world_pos);
+
+    if !is_terrain {
+        // Plates & Stress overlay: clean, stable diffuse shading with zero gradient flicker
+        let ndotl = max(dot(n, l), 0.0);
+        let lit = albedo * (0.28 + ndotl * 0.76);
+        return vec4<f32>(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    }
+
     let eps = 1.0 / 64.0;
-    let h_r = textureSample(tile_tex, tile_sampler, clamp(in.uv + vec2<f32>(eps, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).a;
-    let h_u = textureSample(tile_tex, tile_sampler, clamp(in.uv + vec2<f32>(0.0, eps), vec2<f32>(0.0), vec2<f32>(1.0))).a;
+    let h_r = textureSample(tile_tex, tile_sampler, clamp(safe_uv + vec2<f32>(eps, 0.0), vec2<f32>(0.01), vec2<f32>(0.99))).a;
+    let h_u = textureSample(tile_tex, tile_sampler, clamp(safe_uv + vec2<f32>(0.0, eps), vec2<f32>(0.01), vec2<f32>(0.99))).a;
     let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.9);
     let t_u = normalize(cross(n, up_ref));
     let t_v = normalize(cross(n, t_u));
-    let grad = (t_u * (elev_norm - h_r) + t_v * (elev_norm - h_u)) * 16.0;
+    let grad = (t_u * (elev_norm - h_r) + t_v * (elev_norm - h_u)) * 18.0;
 
-    let is_water = elev_norm < 0.495 && u.atmo_color.w > 0.5;
+    let is_water = elev_norm < 0.495;
     let shaded_n = select(normalize(n + grad), n, is_water);
-
-    let l = normalize(u.light_dir.xyz);
-    let v = normalize(u.cam_pos.xyz - in.world_pos);
     let ndotl = max(dot(shaded_n, l), 0.0);
 
     var spec = 0.0;
     if is_water && ndotl > 0.0 {
         let h_vec = normalize(l + v);
-        spec = pow(max(dot(n, h_vec), 0.0), 52.0) * 0.40;
+        spec = pow(max(dot(n, h_vec), 0.0), 52.0) * 0.38;
     }
 
     let fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.4);
     let day_factor = smoothstep(-0.15, 0.35, dot(n, l));
-    let atmo = u.atmo_color.rgb * fresnel * (0.25 + 0.75 * day_factor) * 0.80;
+    let atmo = u.atmo_color.rgb * fresnel * (0.25 + 0.75 * day_factor) * 0.78;
 
-    let lit = albedo * (0.15 + ndotl * 0.90) + vec3<f32>(spec) + atmo;
+    let lit = albedo * (0.16 + ndotl * 0.88) + vec3<f32>(spec) + atmo;
     return vec4<f32>(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 
 @vertex
 fn vs_atmo(in: VsIn) -> VsOut {
     var out: VsOut;
-    let expanded = normalize(in.normal) * 1.055;
+    let expanded = normalize(in.normal) * 1.045;
     out.clip_pos = u.mvp * vec4<f32>(expanded, 1.0);
     out.normal = in.normal;
     out.world_pos = expanded;
@@ -148,9 +157,9 @@ fn fs_atmo(in: VsOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
     let v = normalize(u.cam_pos.xyz - in.world_pos);
     let l = normalize(u.light_dir.xyz);
-    let rim = pow(clamp(1.0 - abs(dot(n, v)), 0.0, 1.0), 3.0);
+    let rim = pow(clamp(1.0 - abs(dot(n, v)), 0.0, 1.0), 3.2);
     let day = smoothstep(-0.25, 0.45, dot(n, l));
-    let alpha = rim * (0.15 + 0.55 * day) * 0.65;
+    let alpha = rim * (0.15 + 0.55 * day) * 0.62;
     return vec4<f32>(u.atmo_color.rgb, alpha);
 }
 "#;
@@ -182,6 +191,7 @@ pub struct StreamedGlobeRenderer {
     atmo_icount: u32,
     atmo_bg: wgpu::BindGroup,
     gpu_tiles: HashMap<(TileId, u64), GpuTileTexture>,
+    leaf_vbs: HashMap<(TileId, [u32; 4]), wgpu::Buffer>,
     pub offscreen: OffscreenGlobeTarget,
 }
 
@@ -334,15 +344,13 @@ impl StreamedGlobeRenderer {
             cache: None,
         });
 
-        // Shared index buffer for 17x17 tile grid + edge skirts (prevents T-junction cracks)
-        let tile_indices = build_tile_indices_with_skirts(TILE_MESH_GRID);
+        let tile_indices = build_tile_indices(TILE_MESH_GRID);
         let tile_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("planetaria_tile_ib"),
             contents: bytemuck::cast_slice(&tile_indices),
             usage: wgpu::BufferUsages::INDEX,
         });
 
-        // Atmosphere shell mesh + 1x1 dummy texture
         let (atmo_verts, atmo_indices) = build_sphere_shell(32);
         let atmo_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("planetaria_atmo_vb"),
@@ -412,6 +420,7 @@ impl StreamedGlobeRenderer {
             atmo_icount: atmo_indices.len() as u32,
             atmo_bg,
             gpu_tiles: HashMap::new(),
+            leaf_vbs: HashMap::new(),
             offscreen: OffscreenGlobeTarget {
                 width: 800,
                 height: 600,
@@ -480,14 +489,14 @@ impl StreamedGlobeRenderer {
             }),
         );
 
-        // Upload any newly streamed tile textures & build per-leaf vertex buffers
-        let mut active_keys = HashSet::new();
+        let mut active_tex_keys = HashSet::new();
+        let mut active_vb_keys = HashSet::new();
         let mut draw_items = Vec::with_capacity(visible_tiles.len());
 
         for (leaf_id, payload, uv_rect) in visible_tiles {
-            let key = (payload.id, payload.generation);
-            active_keys.insert(key);
-            if !self.gpu_tiles.contains_key(&key) {
+            let tex_key = (payload.id, payload.generation);
+            active_tex_keys.insert(tex_key);
+            if !self.gpu_tiles.contains_key(&tex_key) {
                 let tex = device.create_texture_with_data(
                     queue,
                     &wgpu::TextureDescriptor {
@@ -527,7 +536,7 @@ impl StreamedGlobeRenderer {
                     ],
                 });
                 self.gpu_tiles.insert(
-                    key,
+                    tex_key,
                     GpuTileTexture {
                         _texture: tex,
                         bind_group: bg,
@@ -535,18 +544,30 @@ impl StreamedGlobeRenderer {
                 );
             }
 
-            let verts = build_leaf_tile_vertices(*leaf_id, payload, *uv_rect, archetype);
-            let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("planetaria_leaf_vb"),
-                contents: bytemuck::cast_slice(&verts),
-                usage: wgpu::BufferUsages::VERTEX,
+            let uv_bits = [
+                uv_rect[0].to_bits(),
+                uv_rect[1].to_bits(),
+                uv_rect[2].to_bits(),
+                uv_rect[3].to_bits(),
+            ];
+            let vb_key = (*leaf_id, uv_bits);
+            active_vb_keys.insert(vb_key);
+            self.leaf_vbs.entry(vb_key).or_insert_with(|| {
+                let verts = build_seamless_leaf_vertices(*leaf_id, *uv_rect);
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("planetaria_leaf_vb"),
+                    contents: bytemuck::cast_slice(&verts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
             });
-            draw_items.push((key, vb));
+            draw_items.push((tex_key, vb_key));
         }
 
-        // Keep GPU cache bounded so VRAM stays lean
         if self.gpu_tiles.len() > 240 {
-            self.gpu_tiles.retain(|k, _| active_keys.contains(k));
+            self.gpu_tiles.retain(|k, _| active_tex_keys.contains(k));
+        }
+        if self.leaf_vbs.len() > 280 {
+            self.leaf_vbs.retain(|k, _| active_vb_keys.contains(k));
         }
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -583,11 +604,13 @@ impl StreamedGlobeRenderer {
             rpass.set_index_buffer(self.atmo_ib.slice(..), wgpu::IndexFormat::Uint32);
             rpass.draw_indexed(0..self.atmo_icount, 0, 0..1);
 
-            // 2. Streamed quadtree LOD tiles (Z-buffered)
+            // 2. Seamless streamed quadtree LOD tiles
             rpass.set_pipeline(&self.tile_pipeline);
             rpass.set_index_buffer(self.tile_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            for (key, vb) in &draw_items {
-                if let Some(gpu_tile) = self.gpu_tiles.get(key) {
+            for (tex_key, vb_key) in &draw_items {
+                if let (Some(gpu_tile), Some(vb)) =
+                    (self.gpu_tiles.get(tex_key), self.leaf_vbs.get(vb_key))
+                {
                     rpass.set_bind_group(0, &gpu_tile.bind_group, &[]);
                     rpass.set_vertex_buffer(0, vb.slice(..));
                     rpass.draw_indexed(0..self.tile_index_count, 0, 0..1);
@@ -639,40 +662,13 @@ fn create_offscreen_textures(
     (color_texture, color_view, depth_view)
 }
 
-fn build_leaf_tile_vertices(
-    leaf_id: TileId,
-    payload: &TilePayload,
-    uv_rect: [f32; 4],
-    archetype: PlanetArchetype,
-) -> Vec<TileVertex> {
+/// Generates seamless unit-sphere tile vertices (`17x17`) so adjacent LODs share exact positions
+/// without cracks, splits, z-fighting, or camera-clipping holes.
+fn build_seamless_leaf_vertices(leaf_id: TileId, uv_rect: [f32; 4]) -> Vec<TileVertex> {
     let g = TILE_MESH_GRID;
     let (u0, u1, v0, v1) = tile_uv_bounds(leaf_id);
-    let mut verts = Vec::with_capacity(g * g + g * 4);
-    let is_fluid = archetype == PlanetArchetype::GasGiant;
+    let mut verts = Vec::with_capacity(g * g);
 
-    let sample_payload_elev = |u_norm: f32, v_norm: f32| -> f32 {
-        if is_fluid {
-            return 0.0;
-        }
-        let lx = (u_norm * (g - 1) as f32).clamp(0.0, (g - 1) as f32);
-        let ly = (v_norm * (g - 1) as f32).clamp(0.0, (g - 1) as f32);
-        let x0 = lx.floor() as usize;
-        let y0 = ly.floor() as usize;
-        let x1 = (x0 + 1).min(g - 1);
-        let y1 = (y0 + 1).min(g - 1);
-        let tx = lx - x0 as f32;
-        let ty = ly - y0 as f32;
-        let e00 = payload.elevations_km[y0 * g + x0];
-        let e10 = payload.elevations_km[y0 * g + x1];
-        let e01 = payload.elevations_km[y1 * g + x0];
-        let e11 = payload.elevations_km[y1 * g + x1];
-        let top = e00 + (e10 - e00) * tx;
-        let bot = e01 + (e11 - e01) * tx;
-        let elev = top + (bot - top) * ty;
-        (elev.max(0.0) / 180.0).min(0.045)
-    };
-
-    // Main 17x17 tile vertices
     for gy in 0..g {
         let tv = gy as f32 / (g - 1) as f32;
         let v = v0 + (v1 - v0) * tv as f64;
@@ -682,64 +678,20 @@ fn build_leaf_tile_vertices(
             let u = u0 + (u1 - u0) * tu as f64;
             let tex_u = uv_rect[0] + tu * uv_rect[2];
             let dir = face_uv_to_sphere(leaf_id.face, u, v);
-            let disp = sample_payload_elev(tex_u, tex_v);
-            let pos = dir * (1.0 + disp as f64);
+            let arr = [dir.x as f32, dir.y as f32, dir.z as f32];
             verts.push(TileVertex {
-                pos: [pos.x as f32, pos.y as f32, pos.z as f32],
-                normal: [dir.x as f32, dir.y as f32, dir.z as f32],
+                pos: arr,
+                normal: arr,
                 uv: [tex_u, tex_v],
             });
         }
     }
 
-    // 4 edge skirts pushed inward slightly to eliminate T-junction cracks between LODs
-    let skirt_drop = 0.008;
-    // Top edge (gy = 0)
-    for gx in 0..g {
-        let mut v = verts[gx];
-        v.pos = [
-            v.pos[0] - v.normal[0] * skirt_drop,
-            v.pos[1] - v.normal[1] * skirt_drop,
-            v.pos[2] - v.normal[2] * skirt_drop,
-        ];
-        verts.push(v);
-    }
-    // Bottom edge (gy = g - 1)
-    for gx in 0..g {
-        let mut v = verts[(g - 1) * g + gx];
-        v.pos = [
-            v.pos[0] - v.normal[0] * skirt_drop,
-            v.pos[1] - v.normal[1] * skirt_drop,
-            v.pos[2] - v.normal[2] * skirt_drop,
-        ];
-        verts.push(v);
-    }
-    // Left edge (gx = 0)
-    for gy in 0..g {
-        let mut v = verts[gy * g];
-        v.pos = [
-            v.pos[0] - v.normal[0] * skirt_drop,
-            v.pos[1] - v.normal[1] * skirt_drop,
-            v.pos[2] - v.normal[2] * skirt_drop,
-        ];
-        verts.push(v);
-    }
-    // Right edge (gx = g - 1)
-    for gy in 0..g {
-        let mut v = verts[gy * g + (g - 1)];
-        v.pos = [
-            v.pos[0] - v.normal[0] * skirt_drop,
-            v.pos[1] - v.normal[1] * skirt_drop,
-            v.pos[2] - v.normal[2] * skirt_drop,
-        ];
-        verts.push(v);
-    }
-
     verts
 }
 
-fn build_tile_indices_with_skirts(g: usize) -> Vec<u32> {
-    let mut idx = Vec::with_capacity((g - 1) * (g - 1) * 6 + (g - 1) * 24);
+fn build_tile_indices(g: usize) -> Vec<u32> {
+    let mut idx = Vec::with_capacity((g - 1) * (g - 1) * 6);
     let gu = g as u32;
     for y in 0..(gu - 1) {
         for x in 0..(gu - 1) {
@@ -750,42 +702,6 @@ fn build_tile_indices_with_skirts(g: usize) -> Vec<u32> {
             idx.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
         }
     }
-
-    let base_top = gu * gu;
-    let base_bot = base_top + gu;
-    let base_left = base_bot + gu;
-    let base_right = base_left + gu;
-
-    for i in 0..(gu - 1) {
-        // Top skirt
-        let e0 = i;
-        let e1 = i + 1;
-        let s0 = base_top + i;
-        let s1 = base_top + i + 1;
-        idx.extend_from_slice(&[s0, s1, e0, s1, e1, e0]);
-
-        // Bottom skirt
-        let e0 = (gu - 1) * gu + i;
-        let e1 = e0 + 1;
-        let s0 = base_bot + i;
-        let s1 = base_bot + i + 1;
-        idx.extend_from_slice(&[e0, e1, s0, e1, s1, s0]);
-
-        // Left skirt
-        let e0 = i * gu;
-        let e1 = (i + 1) * gu;
-        let s0 = base_left + i;
-        let s1 = base_left + i + 1;
-        idx.extend_from_slice(&[e0, e1, s0, e1, s1, s0]);
-
-        // Right skirt
-        let e0 = i * gu + (gu - 1);
-        let e1 = (i + 1) * gu + (gu - 1);
-        let s0 = base_right + i;
-        let s1 = base_right + i + 1;
-        idx.extend_from_slice(&[s0, s1, e0, s1, e1, e0]);
-    }
-
     idx
 }
 

@@ -308,10 +308,14 @@ impl TectonicWorld {
         on_progress(0.84, "Filling ocean basins to target hydrosphere...");
         let mut sorted = elevations.clone();
         sorted.sort_by(|a, b| a.total_cmp(b));
-        let target_idx = ((config.water_coverage_target.clamp(0.0, 0.99) * sorted.len() as f64)
-            as usize)
-            .min(sorted.len() - 1);
-        let sea_level = sorted[target_idx];
+        let sea_level = if config.water_coverage_target >= 0.999 {
+            sorted[sorted.len() - 1] + 0.8
+        } else {
+            let target_idx = ((config.water_coverage_target.clamp(0.0, 0.995) * sorted.len() as f64)
+                as usize)
+                .min(sorted.len() - 1);
+            sorted[target_idx]
+        };
 
         for e in &mut elevations {
             *e -= sea_level;
@@ -341,8 +345,9 @@ impl TectonicWorld {
             local_sectors: HashMap::new(),
         };
 
-        // Only carve liquid rivers/lakes on worlds with liquid surface water (not frozen IceWorld or dry deserts).
+        // Only carve liquid rivers/lakes on worlds with liquid surface water and exposed land.
         if world.config.water_coverage_target >= 0.15
+            && world.config.water_coverage_target < 0.999
             && !matches!(
                 world.config.archetype,
                 PlanetArchetype::IceWorld | PlanetArchetype::GasGiant
@@ -764,7 +769,6 @@ impl TectonicWorld {
         let u0 = -1.0 + sid.x as f64 * step;
         let v0 = -1.0 + sid.y as f64 * step;
         let mut elevations_km = Vec::with_capacity(LOCAL_SECTOR_RES * LOCAL_SECTOR_RES);
-        let seed = self.config.seed.wrapping_add(1337);
         for py in 0..LOCAL_SECTOR_RES {
             let lv = py as f64 / (LOCAL_SECTOR_RES - 1) as f64;
             let v = v0 + lv * step;
@@ -772,12 +776,8 @@ impl TectonicWorld {
                 let lu = px as f64 / (LOCAL_SECTOR_RES - 1) as f64;
                 let u = u0 + lu * step;
                 let pdir = face_uv_to_sphere(sid.face, u, v);
-                let (base_e, stress, _) = self.sample_bicubic_or_smooth(pdir);
-                let coast_damp = (base_e.abs() / 0.45).clamp(0.15, 1.0) as f64;
-                let micro = (fbm_3d(pdir * 28.0, seed, 4) * 0.35
-                    + (ridged_fbm_3d(pdir * 52.0, seed + 91, 3) - 0.3) * 0.55 * stress.max(0.0) as f64)
-                    * coast_damp;
-                elevations_km.push(base_e + micro as f32);
+                let (base_e, _, _) = self.sample_bicubic_or_smooth(pdir);
+                elevations_km.push(base_e);
             }
         }
         self.local_sectors.insert(sid, LocalSector { elevations_km });
@@ -814,6 +814,9 @@ impl TectonicWorld {
         delta_km: f32,
         falloff_power: f32,
     ) {
+        if radius_rad < 0.055 {
+            self.refine_sector_at(center_dir);
+        }
         let cos_limit = radius_rad.cos();
         let res = self.resolution;
         let face_stride = res * res;
@@ -849,6 +852,9 @@ impl TectonicWorld {
         radius_rad: f64,
         strength_km: f32,
     ) {
+        if radius_rad < 0.055 {
+            self.refine_sector_at(center_dir);
+        }
         let cos_limit = radius_rad.cos();
         let res = self.resolution;
         let face_stride = res * res;

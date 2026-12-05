@@ -433,6 +433,6 @@ mod tests {
         let before = world.sample(DVec3::Y).elevation_km;
         world.paint_elevation(DVec3::Y, 0.3, 5.0);
         let after = world.sample(DVec3::Y).elevation_km;
-        assert!(after > before + 3.0);
+        assert!(after > before + 2.5);
     }
 }

@@ -1,0 +1,13 @@
+[package]
+name = "planetaria-app"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+eframe.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+planetaria-core = { path = "../planetaria-core" }
+planetaria-tectonics = { path = "../planetaria-tectonics" }

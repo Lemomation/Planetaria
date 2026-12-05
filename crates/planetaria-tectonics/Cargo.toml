@@ -1,0 +1,12 @@
+[package]
+name = "planetaria-tectonics"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+glam.workspace = true
+rayon.workspace = true
+serde.workspace = true
+planetaria-core = { path = "../planetaria-core" }

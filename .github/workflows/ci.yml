@@ -1,0 +1,52 @@
+name: Planetaria CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-sim-linux:
+    name: Test Core & Tectonics (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run simulation unit tests
+        run: cargo test -p planetaria-core -p planetaria-tectonics
+      - name: Run clippy on simulation crates
+        run: cargo clippy -p planetaria-core -p planetaria-tectonics --all-targets -- -D warnings
+
+  build-windows:
+    name: Test, Clippy & Build (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run all workspace tests
+        run: cargo test --workspace
+      - name: Run clippy across workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build release binary
+        run: cargo build --release -p planetaria-app
+      - name: Package artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist
+          Copy-Item target/release/planetaria-app.exe dist/Planetaria.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Planetaria-windows-x86_64
+          path: dist/Planetaria.exe
+          retention-days: 14

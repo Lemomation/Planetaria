@@ -197,14 +197,14 @@ impl DifferentiationProfile {
             };
         }
 
-        // Rocky/icy world: blend silicate/ice mantle (~3.3 g/cm3 rocky, ~2.1 icy) + iron-nickel core (~10.5 g/cm3 compressed).
+        // Rocky/icy world: blend compressed silicate/ice mantle (~4.45 g/cm3 rocky, ~2.25 icy) + iron-nickel core (~11.2 g/cm3).
         let cmf = cfg.core_mass_fraction.clamp(0.05, 0.75);
         let mantle_density_g_cm3 = match cfg.archetype {
             PlanetArchetype::IceWorld => 2.25,
-            PlanetArchetype::OceanWorld => 3.05,
-            _ => 3.35,
+            PlanetArchetype::OceanWorld => 3.75,
+            _ => 4.45,
         };
-        let core_density_g_cm3 = 10.6 + (cfg.radius_km / 6371.0 - 1.0).max(0.0) * 1.4;
+        let core_density_g_cm3 = 11.2 + (cfg.radius_km / 6371.0 - 1.0).max(0.0) * 1.6;
 
         // Volume-weighted density from mass fraction: 1/rho = cmf/rho_c + (1-cmf)/rho_m
         let inv_rho = cmf / core_density_g_cm3 + (1.0 - cmf) / mantle_density_g_cm3;

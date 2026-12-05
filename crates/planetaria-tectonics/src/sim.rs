@@ -709,7 +709,7 @@ impl TectonicWorld {
             }
         };
 
-        let cells = (0..total_cells)
+        let cells: Vec<TectonicCell> = (0..total_cells)
             .map(|i| {
                 let plate = &plates[plate_ids[i] as usize];
                 TectonicCell {

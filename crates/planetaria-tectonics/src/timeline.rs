@@ -174,9 +174,7 @@ impl TectonicTimeline {
             for face in CubeFace::ALL {
                 let f_idx = face.index();
                 for y in 0..macro_res {
-                    let v = (y as f64 + 0.5) / macro_res as f64 * 2.0 - 1.0;
                     for x in 0..macro_res {
-                        let u = (x as f64 + 0.5) / macro_res as f64 * 2.0 - 1.0;
                         let idx = f_idx * macro_res * macro_res + y * macro_res + x;
                         let pid = plate_ids[idx];
                         let dir = dirs[idx];
@@ -187,11 +185,7 @@ impl TectonicTimeline {
                         let mut signed = 0.0f64;
                         let mut kind = BoundaryKind::Interior;
 
-                        for (k, (du, dv)) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)]
-                            .into_iter()
-                            .enumerate()
-                        {
-                            let _ = (du, dv);
+                        for k in 0..4 {
                             let n_idx = nbrs[idx][k];
                             let npid = plate_ids[n_idx];
                             if npid != pid {

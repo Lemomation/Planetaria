@@ -355,7 +355,6 @@ impl StreamedGlobeRenderer {
             usage: wgpu::BufferUsages::INDEX,
         });
         let dummy_tex = device.create_texture_with_data(
-            device,
             &render_state.queue,
             &wgpu::TextureDescriptor {
                 label: Some("planetaria_dummy_tex"),
@@ -490,7 +489,6 @@ impl StreamedGlobeRenderer {
             active_keys.insert(key);
             if !self.gpu_tiles.contains_key(&key) {
                 let tex = device.create_texture_with_data(
-                    device,
                     queue,
                     &wgpu::TextureDescriptor {
                         label: Some("planetaria_tile_tex"),

@@ -25,7 +25,6 @@ const BG_PANEL: egui::Color32 = egui::Color32::from_rgb(32, 34, 38);
 const BG_SPACE: egui::Color32 = egui::Color32::from_rgb(5, 7, 14);
 const BG_SEARCH: egui::Color32 = egui::Color32::from_rgb(26, 28, 32);
 const TEAL_FILL: egui::Color32 = egui::Color32::from_rgb(38, 96, 115);
-const TEAL_HOVER: egui::Color32 = egui::Color32::from_rgb(48, 120, 142);
 const TEAL_BORDER: egui::Color32 = egui::Color32::from_rgb(72, 162, 184);
 const TEXT_LIGHT: egui::Color32 = egui::Color32::from_rgb(236, 242, 246);
 const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(165, 174, 182);

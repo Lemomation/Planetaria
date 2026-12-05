@@ -1,10 +1,22 @@
-use crate::TectonicWorld;
+use crate::{TectonicTimeline, TectonicWorld};
 use directories::ProjectDirs;
-use planetaria_core::PlanetArchetype;
+use planetaria_core::{PlanetArchetype, PlanetConfig};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const PLANET_MAGIC_V2: &[u8; 8] = b"PLNT\x02\x00\x00\x00";
+
+#[derive(Debug, Clone)]
+pub enum LoadWorldError {
+    Io(String),
+    LegacyFormat {
+        id: String,
+        summary: Option<WorldSummary>,
+        message: String,
+    },
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorldSummary {
@@ -72,7 +84,10 @@ pub fn save_world(existing_id: Option<&str>, world: &TectonicWorld) -> Result<Wo
     let data_path = dir.join(format!("{id}.planet"));
     let meta_path = dir.join(format!("{id}.meta.json"));
 
-    let encoded = bincode::serialize(world).map_err(|e| format!("Serialize error: {e}"))?;
+    let payload = bincode::serialize(world).map_err(|e| format!("Serialize error: {e}"))?;
+    let mut encoded = Vec::with_capacity(PLANET_MAGIC_V2.len() + payload.len());
+    encoded.extend_from_slice(PLANET_MAGIC_V2);
+    encoded.extend_from_slice(&payload);
     fs::write(&data_path, &encoded).map_err(|e| format!("Write error: {e}"))?;
 
     let summary = WorldSummary {
@@ -119,10 +134,55 @@ pub fn list_worlds() -> Vec<WorldSummary> {
     list
 }
 
+pub fn load_world_checked(id: &str) -> Result<TectonicWorld, LoadWorldError> {
+    let dir = worlds_dir();
+    let data_path = dir.join(format!("{id}.planet"));
+    let meta_path = dir.join(format!("{id}.meta.json"));
+    let bytes = fs::read(&data_path).map_err(|e| LoadWorldError::Io(format!("Read error: {e}")))?;
+
+    let summary = fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<WorldSummary>(&s).ok());
+
+    if bytes.starts_with(PLANET_MAGIC_V2) {
+        return bincode::deserialize(&bytes[PLANET_MAGIC_V2.len()..])
+            .map_err(|e| LoadWorldError::Io(format!("Corrupted save header: {e}")));
+    }
+
+    // Fallback: older pre-v0.10.0 raw bincode format (schema changed across v0.2..v0.9).
+    if let Ok(world) = bincode::deserialize::<TectonicWorld>(&bytes) {
+        return Ok(world);
+    }
+
+    Err(LoadWorldError::LegacyFormat {
+        id: id.to_string(),
+        summary,
+        message: "World uses a legacy pre-v0.10.0 binary layout.".to_string(),
+    })
+}
+
 pub fn load_world(id: &str) -> Result<TectonicWorld, String> {
-    let data_path = worlds_dir().join(format!("{id}.planet"));
-    let bytes = fs::read(&data_path).map_err(|e| format!("Read error: {e}"))?;
-    bincode::deserialize(&bytes).map_err(|e| format!("Deserialize error: {e}"))
+    load_world_checked(id).map_err(|e| match e {
+        LoadWorldError::Io(s) => s,
+        LoadWorldError::LegacyFormat { message, .. } => message,
+    })
+}
+
+/// Regenerates a legacy saved world cleanly from its preserved `.meta.json` parameters & notes
+/// using the new `512x512x6` engine and overwrites its save in versioned `PLNTv2` format.
+pub fn upgrade_legacy_world(summary: &WorldSummary) -> Result<TectonicWorld, String> {
+    let mut cfg = PlanetConfig::preset(summary.archetype, summary.seed);
+    cfg.name = summary.name.clone();
+    cfg.radius_km = summary.radius_km;
+    cfg.plate_count = summary.plate_count.clamp(4, 48);
+    cfg.water_coverage_target = summary.water_coverage_target;
+    cfg.notes = summary.notes.clone();
+
+    let timeline = TectonicTimeline::simulate_with_progress(cfg, |_, _| {});
+    let last = timeline.epochs.len().saturating_sub(1);
+    let world = TectonicWorld::from_timeline_epoch(&timeline, last, 512, |_, _| {});
+    save_world(Some(&summary.id), &world)?;
+    Ok(world)
 }
 
 pub fn delete_world(id: &str) -> Result<(), String> {

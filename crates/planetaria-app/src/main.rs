@@ -7,14 +7,14 @@ use eframe::egui;
 use glam::{DVec3, Mat4, Vec3};
 use globe_renderer::{ray_sphere_intersect, StreamedGlobeRenderer, ViewMode};
 use planetaria_core::{
-    dir_to_lat_lon, great_circle_distance_km, DifferentiationProfile, PlanetArchetype, PlanetConfig,
-    SplitMix64,
+    dir_to_lat_lon, great_circle_distance_km, random_8digit_seed, DifferentiationProfile,
+    PlanetArchetype, PlanetConfig, SplitMix64,
 };
-use planetaria_streaming::TileStreamer;
 use planetaria_tectonics::{
-    delete_world, format_bytes, lat_lon_to_sphere, list_worlds, load_world, save_world,
-    sector_lat_lon_bounds, worlds_dir, TectonicWorld, WorldSnapshot, WorldSummary,
-    LOCAL_SECTOR_LOD, LOCAL_SECTOR_RES,
+    delete_world, format_bytes, lat_lon_to_sphere, list_worlds, load_world_checked, save_world,
+    sector_lat_lon_bounds, upgrade_legacy_world, worlds_dir, DirtyFaceRects, LoadWorldError,
+    TectonicTimeline, TectonicWorld, WorldSnapshot, WorldSummary, LOCAL_SECTOR_LOD,
+    LOCAL_SECTOR_RES,
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -41,6 +41,7 @@ enum AppScreen {
     MainMenu,
     CreateWizard,
     Simulating,
+    Timeline,
     Explorer,
 }
 
@@ -236,14 +237,26 @@ fn draw_tool_icon(painter: &egui::Painter, rect: egui::Rect, tool: EditorTool, c
 struct SimJobState {
     progress: f32,
     stage: String,
-    result: Option<TectonicWorld>,
+    result_timeline: Option<TectonicTimeline>,
+    result_world: Option<TectonicWorld>,
+}
+
+struct TimelineState {
+    timeline: TectonicTimeline,
+    epoch_idx: usize,
+    uploaded_epoch: usize,
+    playing: bool,
+    play_accum: f32,
 }
 
 struct ActivePlanet {
     id: Option<String>,
     world: Arc<TectonicWorld>,
-    streamer: TileStreamer,
     dirty: bool,
+    needs_full_upload: bool,
+    needs_river_upload: bool,
+    needs_sector_upload: bool,
+    pending_dirty_rects: Option<DirtyFaceRects>,
     undo_stack: Vec<WorldSnapshot>,
     redo_stack: Vec<WorldSnapshot>,
     stroke_snapshot: Option<WorldSnapshot>,
@@ -255,13 +268,15 @@ struct PlanetariaApp {
     saved_worlds: Vec<WorldSummary>,
     search_query: String,
     menu_error: Option<String>,
+    legacy_upgrade_target: Option<WorldSummary>,
     update_status: Arc<Mutex<UpdateStatus>>,
     logo_tex: Option<egui::TextureHandle>,
 
-    // Wizard state
+    // Wizard & Phase 1.5 Timeline state
     draft_config: PlanetConfig,
     draft_resolution: usize,
     sim_job: Option<Arc<Mutex<SimJobState>>>,
+    timeline_state: Option<TimelineState>,
 
     // Explorer state
     renderer: Option<StreamedGlobeRenderer>,
@@ -324,11 +339,13 @@ impl PlanetariaApp {
             saved_worlds,
             search_query: String::new(),
             menu_error: None,
+            legacy_upgrade_target: None,
             update_status,
             logo_tex,
             draft_config: PlanetConfig::default(),
-            draft_resolution: 192,
+            draft_resolution: 512,
             sim_job: None,
+            timeline_state: None,
             renderer,
             active: None,
             view_mode: ViewMode::Terrain,
@@ -360,15 +377,15 @@ impl PlanetariaApp {
 
     fn start_simulation_job(&mut self) {
         let cfg = self.draft_config.clone();
-        let res = self.draft_resolution;
         let state = Arc::new(Mutex::new(SimJobState {
             progress: 0.02,
-            stage: "Initializing planetary accretion...".to_string(),
-            result: None,
+            stage: "Initializing plate tectonics simulation...".to_string(),
+            result_timeline: None,
+            result_world: None,
         }));
         let state_bg = Arc::clone(&state);
         std::thread::spawn(move || {
-            let world = TectonicWorld::generate_with_progress(cfg, res, |pct, msg| {
+            let timeline = TectonicTimeline::simulate_with_progress(cfg, |pct, msg| {
                 if let Ok(mut guard) = state_bg.lock() {
                     guard.progress = pct;
                     guard.stage = msg.to_string();
@@ -376,8 +393,40 @@ impl PlanetariaApp {
             });
             if let Ok(mut guard) = state_bg.lock() {
                 guard.progress = 1.0;
-                guard.stage = "Saving planet to local storage...".to_string();
-                guard.result = Some(world);
+                guard.stage = "Opening Phase 1.5 Tectonic Drift Timeline...".to_string();
+                guard.result_timeline = Some(timeline);
+            }
+        });
+        self.sim_job = Some(state);
+        self.screen = AppScreen::Simulating;
+    }
+
+    fn freeze_timeline_epoch(&mut self, epoch_idx: usize) {
+        let Some(ts) = self.timeline_state.take() else {
+            return;
+        };
+        let res = self.draft_resolution;
+        let state = Arc::new(Mutex::new(SimJobState {
+            progress: 0.05,
+            stage: format!(
+                "Locking epoch {} Ma & carving watershed geography...",
+                ts.timeline.epochs[epoch_idx].epoch_ma
+            ),
+            result_timeline: None,
+            result_world: None,
+        }));
+        let state_bg = Arc::clone(&state);
+        std::thread::spawn(move || {
+            let world = TectonicWorld::from_timeline_epoch(&ts.timeline, epoch_idx, res, |pct, msg| {
+                if let Ok(mut guard) = state_bg.lock() {
+                    guard.progress = pct;
+                    guard.stage = msg.to_string();
+                }
+            });
+            if let Ok(mut guard) = state_bg.lock() {
+                guard.progress = 1.0;
+                guard.stage = "Saving planet to local library...".to_string();
+                guard.result_world = Some(world);
             }
         });
         self.sim_job = Some(state);
@@ -386,12 +435,14 @@ impl PlanetariaApp {
 
     fn open_world_into_explorer(&mut self, id: Option<String>, world: TectonicWorld) {
         let world_arc = Arc::new(world);
-        let streamer = TileStreamer::new(Arc::clone(&world_arc), 128 * 1024 * 1024);
         self.active = Some(ActivePlanet {
             id,
             world: world_arc,
-            streamer,
             dirty: false,
+            needs_full_upload: true,
+            needs_river_upload: true,
+            needs_sector_upload: true,
+            pending_dirty_rects: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             stroke_snapshot: None,
@@ -433,9 +484,9 @@ impl PlanetariaApp {
                 let w = Arc::make_mut(&mut active.world);
                 w.restore(prev);
                 active.dirty = true;
-                active
-                    .streamer
-                    .update_world(Arc::clone(&active.world), self.view_mode.to_tile_mode());
+                active.needs_full_upload = true;
+                active.needs_river_upload = true;
+                active.needs_sector_upload = true;
             }
         }
     }
@@ -447,9 +498,9 @@ impl PlanetariaApp {
                 let w = Arc::make_mut(&mut active.world);
                 w.restore(next);
                 active.dirty = true;
-                active
-                    .streamer
-                    .update_world(Arc::clone(&active.world), self.view_mode.to_tile_mode());
+                active.needs_full_upload = true;
+                active.needs_river_upload = true;
+                active.needs_sector_upload = true;
             }
         }
     }
@@ -721,7 +772,8 @@ impl PlanetariaApp {
                 .min_size(egui::vec2(222.0, 48.0));
 
                 if ui.add(new_btn).clicked() {
-                    self.draft_config = PlanetConfig::preset(PlanetArchetype::Terrestrial, 42);
+                    self.draft_config =
+                        PlanetConfig::preset(PlanetArchetype::Terrestrial, random_8digit_seed());
                     self.screen = AppScreen::CreateWizard;
                 }
 
@@ -832,6 +884,46 @@ impl PlanetariaApp {
                             ui.add_space(8.0);
                             ui.colored_label(egui::Color32::LIGHT_RED, err);
                         }
+                        if let Some(legacy) = self.legacy_upgrade_target.clone() {
+                            ui.add_space(10.0);
+                            egui::Frame::none()
+                                .fill(TEAL_FILL)
+                                .stroke(egui::Stroke::new(1.5_f32, GOLD_ACCENT))
+                                .rounding(8.0)
+                                .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "'{}' was saved in a legacy pre-v0.10 format. Regenerate it in 512x512 GPU format using seed {} & saved notes?",
+                                                legacy.name, legacy.seed
+                                            ))
+                                            .color(TEXT_LIGHT),
+                                        );
+                                        if ui.button("Upgrade & Open").clicked() {
+                                            match upgrade_legacy_world(&legacy) {
+                                                Ok(world) => {
+                                                    self.legacy_upgrade_target = None;
+                                                    self.menu_error = None;
+                                                    self.refresh_world_list();
+                                                    self.open_world_into_explorer(
+                                                        Some(legacy.id.clone()),
+                                                        world,
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    self.menu_error = Some(format!(
+                                                        "Legacy upgrade failed: {e}"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        if ui.button("Dismiss").clicked() {
+                                            self.legacy_upgrade_target = None;
+                                        }
+                                    });
+                                });
+                        }
 
                         ui.add_space(18.0);
 
@@ -862,8 +954,10 @@ impl PlanetariaApp {
                                 .rounding(10.0)
                                 .min_size(egui::vec2(240.0, 44.0));
                                 if ui.add(cta).clicked() {
-                                    self.draft_config =
-                                        PlanetConfig::preset(PlanetArchetype::Terrestrial, 42);
+                                    self.draft_config = PlanetConfig::preset(
+                                        PlanetArchetype::Terrestrial,
+                                        random_8digit_seed(),
+                                    );
                                     self.screen = AppScreen::CreateWizard;
                                 }
                             });
@@ -950,12 +1044,29 @@ impl PlanetariaApp {
                                     }
 
                                     if let Some(id) = open_id {
-                                        match load_world(&id) {
+                                        match load_world_checked(&id) {
                                             Ok(world) => {
                                                 self.menu_error = None;
+                                                self.legacy_upgrade_target = None;
                                                 self.open_world_into_explorer(Some(id), world);
                                             }
-                                            Err(e) => {
+                                            Err(LoadWorldError::LegacyFormat {
+                                                summary: Some(sum),
+                                                ..
+                                            }) => {
+                                                self.menu_error = None;
+                                                self.legacy_upgrade_target = Some(sum);
+                                            }
+                                            Err(LoadWorldError::LegacyFormat {
+                                                summary: None,
+                                                message,
+                                                ..
+                                            }) => {
+                                                self.legacy_upgrade_target = None;
+                                                self.menu_error = Some(message);
+                                            }
+                                            Err(LoadWorldError::Io(e)) => {
+                                                self.legacy_upgrade_target = None;
                                                 self.menu_error =
                                                     Some(format!("Failed to load planet: {e}"));
                                             }
@@ -1179,13 +1290,12 @@ impl PlanetariaApp {
                                         );
                                         ui.add(egui::DragValue::new(&mut self.draft_config.seed));
                                         if ui.button("Randomize").clicked() {
-                                            self.draft_config.seed =
-                                                self.draft_config.seed.wrapping_add(137);
+                                            self.draft_config.seed = random_8digit_seed();
                                         }
                                         ui.add_space(10.0);
-                                        ui.label("Grid:");
-                                        ui.selectable_value(&mut self.draft_resolution, 128, "128");
-                                        ui.selectable_value(&mut self.draft_resolution, 192, "192");
+                                        ui.label("GPU Grid:");
+                                        ui.selectable_value(&mut self.draft_resolution, 256, "256");
+                                        ui.selectable_value(&mut self.draft_resolution, 512, "512");
                                     });
 
                                     ui.add_space(10.0);
@@ -1329,7 +1439,7 @@ impl PlanetariaApp {
 
                                     ui.add_space(14.0);
                                     let go_btn = egui::Button::new(
-                                        egui::RichText::new("Run Planetary Formation Simulation")
+                                        egui::RichText::new("Run Tectonic Drift Simulation")
                                             .size(16.5)
                                             .color(TEXT_LIGHT),
                                     )
@@ -1350,11 +1460,40 @@ impl PlanetariaApp {
             });
     }
 
+    fn draw_starfield(
+        &self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        eye: Vec3,
+        proj: Mat4,
+    ) {
+        let star_vp = proj * Mat4::look_at_rh(Vec3::ZERO, -eye.normalize(), Vec3::Y);
+        for &(s_dir, size, b) in &self.stars {
+            let clip = star_vp * s_dir.extend(1.0);
+            if clip.w > 0.0 {
+                let ndc = clip.truncate() / clip.w;
+                if ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0 {
+                    let sx = rect.left() + (ndc.x * 0.5 + 0.5) * rect.width();
+                    let sy = rect.top() + (0.5 - ndc.y * 0.5) * rect.height();
+                    painter.circle_filled(
+                        egui::pos2(sx, sy),
+                        size,
+                        egui::Color32::from_rgb(b, b, b.saturating_add(12)),
+                    );
+                }
+            }
+        }
+    }
+
     fn ui_simulating(&mut self, ctx: &egui::Context) {
+        let mut finished_timeline: Option<TectonicTimeline> = None;
         let mut finished_world: Option<TectonicWorld> = None;
         let (progress, stage) = if let Some(job) = &self.sim_job {
             if let Ok(mut guard) = job.lock() {
-                if let Some(world) = guard.result.take() {
+                if let Some(tl) = guard.result_timeline.take() {
+                    finished_timeline = Some(tl);
+                }
+                if let Some(world) = guard.result_world.take() {
                     finished_world = Some(world);
                 }
                 (guard.progress, guard.stage.clone())
@@ -1364,6 +1503,24 @@ impl PlanetariaApp {
         } else {
             (0.0, "Running...".to_string())
         };
+
+        if let Some(tl) = finished_timeline {
+            self.sim_job = None;
+            let last_idx = tl.epochs.len().saturating_sub(1);
+            self.timeline_state = Some(TimelineState {
+                timeline: tl,
+                epoch_idx: last_idx,
+                uploaded_epoch: usize::MAX,
+                playing: false,
+                play_accum: 0.0,
+            });
+            self.view_mode = ViewMode::Terrain;
+            self.yaw = 0.5;
+            self.pitch = 0.25;
+            self.zoom_level = 1.75;
+            self.screen = AppScreen::Timeline;
+            return;
+        }
 
         if let Some(world) = finished_world {
             self.sim_job = None;
@@ -1383,7 +1540,7 @@ impl PlanetariaApp {
                 ui.vertical_centered(|ui| {
                     ui.add_space(220.0);
                     ui.heading(
-                        egui::RichText::new("Forming Planet...")
+                        egui::RichText::new("Simulating Planetary Evolution...")
                             .size(26.0)
                             .color(TEXT_LIGHT),
                     );
@@ -1396,6 +1553,235 @@ impl PlanetariaApp {
                     ui.add_space(12.0);
                     ui.label(egui::RichText::new(stage).size(14.0).color(TEXT_MUTED));
                 });
+            });
+    }
+
+    /// Phase 1.5: Interactive read-only Tectonic Drift Timeline before entering the high-res Sculptor.
+    fn ui_timeline(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.timeline_state.is_none() {
+            self.screen = AppScreen::CreateWizard;
+            return;
+        }
+
+        let mut go_back_wizard = false;
+        let mut freeze_epoch: Option<usize> = None;
+
+        // Top Bar
+        egui::TopBottomPanel::top("timeline_top_bar")
+            .frame(egui::Frame::none().fill(BG_CHROME).inner_margin(10.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new("< Parameters")
+                                .fill(BG_PANEL)
+                                .rounding(8.0),
+                        )
+                        .clicked()
+                    {
+                        go_back_wizard = true;
+                    }
+
+                    ui.add_space(12.0);
+                    if let Some(ts) = &self.timeline_state {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Phase 1.5: Tectonic Drift Timeline  -  {} (Seed: {})",
+                                ts.timeline.config.name, ts.timeline.config.seed
+                            ))
+                            .size(16.0)
+                            .strong()
+                            .color(TEXT_LIGHT),
+                        );
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let select_btn = egui::Button::new(
+                            egui::RichText::new("Freeze Epoch & Enter Sculptor >")
+                                .size(14.0)
+                                .strong()
+                                .color(TEXT_LIGHT),
+                        )
+                        .fill(TEAL_FILL)
+                        .stroke(egui::Stroke::new(1.8_f32, TEAL_BORDER))
+                        .rounding(8.0)
+                        .min_size(egui::vec2(230.0, 34.0));
+                        if ui.add(select_btn).clicked() {
+                            if let Some(ts) = &self.timeline_state {
+                                freeze_epoch = Some(ts.epoch_idx);
+                            }
+                        }
+
+                        ui.add_space(10.0);
+                        let layer_btn = egui::Button::new(
+                            egui::RichText::new(format!("Layer: {}", self.view_mode.label()))
+                                .size(12.5)
+                                .color(TEXT_LIGHT),
+                        )
+                        .fill(BG_PANEL)
+                        .stroke(egui::Stroke::new(1.2_f32, TEAL_BORDER))
+                        .rounding(14.0)
+                        .min_size(egui::vec2(115.0, 30.0));
+                        if ui.add(layer_btn).clicked() {
+                            self.view_mode = self.view_mode.next();
+                        }
+                    });
+                });
+            });
+
+        // Bottom Timeline Bar (read-only playback & geological scrub)
+        egui::TopBottomPanel::bottom("timeline_controls")
+            .frame(egui::Frame::none().fill(BG_PANEL).inner_margin(14.0))
+            .show(ctx, |ui| {
+                let dt = ctx.input(|i| i.stable_dt).min(0.1);
+                if let Some(ts) = &mut self.timeline_state {
+                    let max_idx = ts.timeline.epochs.len().saturating_sub(1);
+                    if ts.playing {
+                        ts.play_accum += dt;
+                        if ts.play_accum >= 0.35 {
+                            ts.play_accum = 0.0;
+                            ts.epoch_idx = if ts.epoch_idx >= max_idx {
+                                0
+                            } else {
+                                ts.epoch_idx + 1
+                            };
+                        }
+                        ctx.request_repaint();
+                    }
+
+                    let cur_epoch = &ts.timeline.epochs[ts.epoch_idx];
+                    ui.horizontal(|ui| {
+                        let play_lbl = if ts.playing { "Pause" } else { "Play Drift" };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(play_lbl)
+                                        .strong()
+                                        .color(TEXT_LIGHT),
+                                )
+                                .fill(TEAL_FILL)
+                                .rounding(8.0)
+                                .min_size(egui::vec2(96.0, 32.0)),
+                            )
+                            .clicked()
+                        {
+                            ts.playing = !ts.playing;
+                        }
+
+                        ui.add_space(12.0);
+                        let prev_w = ui.style().spacing.slider_width;
+                        ui.style_mut().spacing.slider_width =
+                            (ui.available_width() - 360.0).max(180.0);
+                        let slider_resp = ui.add(
+                            egui::Slider::new(&mut ts.epoch_idx, 0..=max_idx)
+                                .show_value(false),
+                        );
+                        ui.style_mut().spacing.slider_width = prev_w;
+                        if slider_resp.dragged() {
+                            ts.playing = false;
+                        }
+
+                        ui.add_space(12.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} Ma   |   Land: {:.1}%   |   Stress: {:.2}",
+                                cur_epoch.epoch_ma, cur_epoch.land_pct, cur_epoch.peak_stress
+                            ))
+                            .size(13.5)
+                            .strong()
+                            .color(GOLD_ACCENT),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Read-only tectonic simulation preview: scrub or pause on an epoch you like, then click 'Freeze Epoch & Enter Sculptor' to generate full high-res terrain.",
+                        )
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                    );
+                }
+            });
+
+        if go_back_wizard {
+            self.timeline_state = None;
+            self.screen = AppScreen::CreateWizard;
+            return;
+        }
+        if let Some(idx) = freeze_epoch {
+            self.freeze_timeline_epoch(idx);
+            return;
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(BG_SPACE))
+            .show(ctx, |ui| {
+                let rect = ui.available_rect_before_wrap();
+                let response = ui.allocate_rect(rect, egui::Sense::drag());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 0.0, BG_SPACE);
+
+                let aspect = (rect.width() / rect.height().max(1.0)).max(0.1);
+                let (eye, fov_rad, fov_scale) = self.camera_params();
+                let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
+                let proj = Mat4::perspective_rh(fov_rad, aspect, 0.005, 20.0);
+                let mvp = proj * view;
+
+                self.draw_starfield(&painter, rect, eye, proj);
+
+                if response.dragged_by(egui::PointerButton::Primary)
+                    || response.dragged_by(egui::PointerButton::Secondary)
+                    || response.dragged_by(egui::PointerButton::Middle)
+                {
+                    let delta = response.drag_delta();
+                    let orbit_scale = (self.zoom_level * 0.45 / fov_scale as f32).clamp(0.01, 1.0);
+                    self.yaw -= delta.x * 0.007 * orbit_scale;
+                    self.pitch = (self.pitch + delta.y * 0.007 * orbit_scale).clamp(-1.48, 1.48);
+                }
+                if response.hovered() {
+                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                    if scroll.abs() > 0.1 {
+                        let step = self.zoom_level.max(0.025) * 0.003;
+                        self.zoom_level = (self.zoom_level - scroll * step).clamp(0.025, 5.0);
+                    }
+                }
+
+                if let (Some(ts), Some(renderer), Some(wgpu_state)) = (
+                    &mut self.timeline_state,
+                    &mut self.renderer,
+                    frame.wgpu_render_state(),
+                ) {
+                    if ts.uploaded_epoch != ts.epoch_idx {
+                        let ep = &ts.timeline.epochs[ts.epoch_idx];
+                        renderer.upload_timeline_epoch(
+                            wgpu_state,
+                            ts.timeline.macro_res,
+                            &ep.heights_km,
+                            &ep.macro_cells,
+                            &ep.plates,
+                        );
+                        ts.uploaded_epoch = ts.epoch_idx;
+                    }
+                    let ppp = ctx.pixels_per_point();
+                    let px_w = (rect.width() * ppp).round() as u32;
+                    let px_h = (rect.height() * ppp).round() as u32;
+                    renderer.ensure_size(wgpu_state, px_w, px_h);
+                    renderer.render_frame(
+                        wgpu_state,
+                        mvp,
+                        (eye.normalize() + Vec3::new(0.45, 0.55, 0.25)).normalize(),
+                        eye,
+                        ts.timeline.config.archetype,
+                        self.view_mode,
+                        &[],
+                    );
+                    painter.image(
+                        renderer.offscreen.egui_tex_id,
+                        rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
             });
     }
 
@@ -1463,7 +1849,6 @@ impl PlanetariaApp {
         let mut trigger_save = false;
         let mut trigger_undo = false;
         let mut trigger_redo = false;
-        let mut rebuild_view = false;
 
         egui::TopBottomPanel::top("explorer_top_bar")
             .frame(egui::Frame::none().fill(BG_CHROME).inner_margin(8.0))
@@ -1575,7 +1960,6 @@ impl PlanetariaApp {
                         .clicked()
                         {
                             self.view_mode = self.view_mode.next();
-                            rebuild_view = true;
                         }
                     });
                 });
@@ -1589,13 +1973,6 @@ impl PlanetariaApp {
         }
         if trigger_redo {
             self.redo();
-        }
-        if rebuild_view {
-            if let Some(active) = &mut self.active {
-                active
-                    .streamer
-                    .set_color_mode(self.view_mode.to_tile_mode());
-            }
         }
         if go_back {
             if self.active.as_ref().is_some_and(|a| a.dirty) {
@@ -1828,22 +2205,7 @@ impl PlanetariaApp {
                 let mvp = proj * view;
 
                 // 1. Parallax 3D Starfield
-                let star_vp = proj * Mat4::look_at_rh(Vec3::ZERO, -eye.normalize(), Vec3::Y);
-                for &(s_dir, size, b) in &self.stars {
-                    let clip = star_vp * s_dir.extend(1.0);
-                    if clip.w > 0.0 {
-                        let ndc = clip.truncate() / clip.w;
-                        if ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0 {
-                            let sx = rect.left() + (ndc.x * 0.5 + 0.5) * rect.width();
-                            let sy = rect.top() + (0.5 - ndc.y * 0.5) * rect.height();
-                            painter.circle_filled(
-                                egui::pos2(sx, sy),
-                                size,
-                                egui::Color32::from_rgb(b, b, b.saturating_add(12)),
-                            );
-                        }
-                    }
-                }
+                self.draw_starfield(&painter, rect, eye, proj);
 
                 // Orbit & Zoom controls
                 let orbit_drag = response.dragged_by(egui::PointerButton::Secondary)
@@ -1911,8 +2273,7 @@ impl PlanetariaApp {
                     ctx.request_repaint();
                 }
 
-                // Tool Interactions
-                let mut world_edited = false;
+                // Tool Interactions (zero-lag GPU partial updates)
                 if let Some(active) = &mut self.active {
                     if self.tool.is_brush() {
                         let primary_down = response.is_pointer_button_down_on()
@@ -1929,42 +2290,36 @@ impl PlanetariaApp {
                                 self.brush_trail.push_back((hit, now_sec));
                                 let rad = (self.brush_radius_deg as f64).to_radians();
                                 let w = Arc::make_mut(&mut active.world);
-                                match self.tool {
+                                let step_dirty = match self.tool {
                                     EditorTool::Raise => {
                                         if self.raise_out_of_sea {
-                                            w.paint_raise_out_of_sea(hit, rad);
+                                            w.paint_raise_out_of_sea(hit, rad)
                                         } else {
                                             w.paint_elevation(
                                                 hit,
                                                 rad,
                                                 self.brush_strength,
                                                 self.brush_falloff,
-                                            );
+                                            )
                                         }
                                     }
-                                    EditorTool::Lower => {
-                                        w.paint_elevation(
-                                            hit,
-                                            rad,
-                                            -self.brush_strength,
-                                            self.brush_falloff,
-                                        );
-                                    }
-                                    EditorTool::MountainRange => {
-                                        w.paint_mountain_range(
-                                            hit,
-                                            self.prev_brush_dir,
-                                            rad,
-                                            self.brush_strength,
-                                        );
-                                    }
-                                    EditorTool::Smooth => {
-                                        w.paint_smooth(
-                                            hit,
-                                            rad,
-                                            (self.brush_strength * 0.45).clamp(0.1, 0.85),
-                                        );
-                                    }
+                                    EditorTool::Lower => w.paint_elevation(
+                                        hit,
+                                        rad,
+                                        -self.brush_strength,
+                                        self.brush_falloff,
+                                    ),
+                                    EditorTool::MountainRange => w.paint_mountain_range(
+                                        hit,
+                                        self.prev_brush_dir,
+                                        rad,
+                                        self.brush_strength,
+                                    ),
+                                    EditorTool::Smooth => w.paint_smooth(
+                                        hit,
+                                        rad,
+                                        (self.brush_strength * 0.45).clamp(0.1, 0.85),
+                                    ),
                                     EditorTool::Flatten => {
                                         let target = active.flatten_target_km.unwrap_or(0.5);
                                         w.paint_flatten(
@@ -1972,13 +2327,13 @@ impl PlanetariaApp {
                                             rad,
                                             target,
                                             (self.brush_strength * 0.65).clamp(0.35, 1.0),
-                                        );
+                                        )
                                     }
-                                    _ => {}
-                                }
+                                    _ => [None; 6],
+                                };
+                                merge_dirty_rects(&mut active.pending_dirty_rects, step_dirty);
                                 self.prev_brush_dir = Some(hit);
                                 active.dirty = true;
-                                world_edited = true;
                             }
                         } else if let Some(snap) = active.stroke_snapshot.take() {
                             active.undo_stack.push(snap);
@@ -1993,7 +2348,7 @@ impl PlanetariaApp {
                             let w = Arc::make_mut(&mut active.world);
                             w.carve_river_from_source(hit);
                             active.dirty = true;
-                            world_edited = true;
+                            active.needs_river_upload = true;
                         }
                     } else if self.tool == EditorTool::RefineSector && response.clicked() {
                         if let Some(hit) = pointer_dir {
@@ -2002,7 +2357,7 @@ impl PlanetariaApp {
                             let w = Arc::make_mut(&mut active.world);
                             let sid = w.refine_sector_at(hit);
                             active.dirty = true;
-                            world_edited = true;
+                            active.needs_sector_upload = true;
                             self.status_toast = Some(format!(
                                 "Refined tile ({}, {}) to {}x{} local detail",
                                 sid.x, sid.y, LOCAL_SECTOR_RES, LOCAL_SECTOR_RES
@@ -2023,27 +2378,32 @@ impl PlanetariaApp {
                             }
                         }
                     }
-
-                    if world_edited {
-                        active
-                            .streamer
-                            .update_world(Arc::clone(&active.world), self.view_mode.to_tile_mode());
-                    }
                 }
 
-                // 2. Hierarchical Quadtree Tile Streaming + Z-buffered wgpu offscreen render
-                let mut stream_stats = None;
+                // 2. Instant GPU Upload Sync + Per-Pixel Cartographic Sphere Render
                 if let (Some(active), Some(renderer), Some(wgpu_state)) = (
                     &mut self.active,
                     &mut self.renderer,
                     frame.wgpu_render_state(),
                 ) {
-                    let cam_d = DVec3::new(eye.x as f64, eye.y as f64, eye.z as f64);
-                    let visible_tiles = active.streamer.frame_step(cam_d, fov_scale);
-                    let stats = active.streamer.stats();
-                    stream_stats = Some(stats);
-                    if stats.pending_tiles > 0 {
-                        ctx.request_repaint();
+                    if active.needs_full_upload {
+                        renderer.upload_full_world(wgpu_state, &active.world);
+                        active.needs_full_upload = false;
+                        active.needs_river_upload = false;
+                        active.needs_sector_upload = false;
+                        active.pending_dirty_rects = None;
+                    } else {
+                        if let Some(dirty) = active.pending_dirty_rects.take() {
+                            renderer.upload_dirty_rects(wgpu_state, &active.world, &dirty);
+                        }
+                        if active.needs_sector_upload {
+                            renderer.upload_all_detail_sectors(wgpu_state, &active.world);
+                            active.needs_sector_upload = false;
+                        }
+                        if active.needs_river_upload {
+                            renderer.upload_rivers(wgpu_state, &active.world);
+                            active.needs_river_upload = false;
+                        }
                     }
 
                     let ppp = ctx.pixels_per_point();
@@ -2057,7 +2417,7 @@ impl PlanetariaApp {
                         eye,
                         active.world.config.archetype,
                         self.view_mode,
-                        &visible_tiles,
+                        &active.world.lakes,
                     );
 
                     painter.image(
@@ -2343,30 +2703,34 @@ impl PlanetariaApp {
                     }
                 }
 
-                // 7. Bottom Telemetry + Tile Streaming Stats
+                // 7. Bottom Telemetry + GPU Engine Stats
                 if let Some(active) = &self.active {
                     let effective_alt_km =
                         (self.zoom_level as f64) * active.world.config.radius_km;
-                    let stream_str = if let Some(s) = stream_stats {
-                        format!(
-                            "LOD 0..{}  |  {} tiles ({})  |  ",
-                            s.max_active_lod,
-                            s.cached_tiles,
-                            format_bytes(s.cached_bytes as u64)
-                        )
-                    } else {
-                        String::new()
-                    };
+                    let res = active.world.resolution;
+                    let refined_cnt = active
+                        .world
+                        .local_sectors
+                        .keys()
+                        .filter(|s| s.lod == LOCAL_SECTOR_LOD)
+                        .count();
+                    let stats_str = format!(
+                        "GPU {}x{}x6  |  Rivers: {}  |  Refined Tiles: {}  |  ",
+                        res,
+                        res,
+                        active.world.rivers.len(),
+                        refined_cnt
+                    );
 
                     let hud_text = if let Some((lat, lon, elev, crust)) = &self.hover_info {
                         format!(
                             "{}View Alt: {:.0} km   |   {:.2} deg, {:.2} deg   |   Elev: {:.2} km ({})",
-                            stream_str, effective_alt_km, lat, lon, elev, crust
+                            stats_str, effective_alt_km, lat, lon, elev, crust
                         )
                     } else {
                         format!(
                             "{}View Alt: {:.0} km   |   Scroll: Zoom  |  Right-drag: Orbit",
-                            stream_str, effective_alt_km
+                            stats_str, effective_alt_km
                         )
                     };
                     painter.text(
@@ -2378,6 +2742,31 @@ impl PlanetariaApp {
                     );
                 }
             });
+    }
+}
+
+fn merge_dirty_rects(dst: &mut Option<DirtyFaceRects>, src: DirtyFaceRects) {
+    match dst {
+        None => {
+            if src.iter().any(|r| r.is_some()) {
+                *dst = Some(src);
+            }
+        }
+        Some(prev) => {
+            for i in 0..6 {
+                if let Some(s) = src[i] {
+                    prev[i] = Some(match prev[i] {
+                        Some(p) => [
+                            p[0].min(s[0]),
+                            p[1].min(s[1]),
+                            p[2].max(s[2]),
+                            p[3].max(s[3]),
+                        ],
+                        None => s,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -2393,6 +2782,7 @@ impl eframe::App for PlanetariaApp {
             AppScreen::MainMenu => self.ui_main_menu(ctx),
             AppScreen::CreateWizard => self.ui_create_wizard(ctx),
             AppScreen::Simulating => self.ui_simulating(ctx),
+            AppScreen::Timeline => self.ui_timeline(ctx, frame),
             AppScreen::Explorer => self.ui_explorer(ctx, frame),
         }
 

@@ -1,7 +1,24 @@
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const GRAVITATIONAL_CONSTANT: f64 = 6.67430e-11;
+static SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Generates a unique 8-digit seed (`10_000_000..=99_999_999`) from high-resolution system time.
+pub fn random_8digit_seed() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(123456789);
+    let seq = SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut z = nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    10_000_000 + (z % 90_000_000)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlanetArchetype {
@@ -74,7 +91,7 @@ pub struct PlanetConfig {
 
 impl Default for PlanetConfig {
     fn default() -> Self {
-        Self::preset(PlanetArchetype::Terrestrial, 42)
+        Self::preset(PlanetArchetype::Terrestrial, random_8digit_seed())
     }
 }
 

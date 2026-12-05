@@ -66,3 +66,27 @@ pub fn fbm_3d(p: DVec3, seed: u64, octaves: u32) -> f64 {
         0.0
     }
 }
+
+/// Ridged multifractal noise in [0.0, 1.0] for jagged orogenic mountain chains.
+pub fn ridged_fbm_3d(p: DVec3, seed: u64, octaves: u32) -> f64 {
+    let mut sum = 0.0;
+    let mut amp = 0.5;
+    let mut freq = 1.0;
+    let mut weight = 1.0;
+    let mut norm = 0.0;
+    for o in 0..octaves {
+        let mut signal = 1.0 - value_noise_3d(p * freq, seed.wrapping_add(o as u64 * 2029)).abs();
+        signal *= signal;
+        signal *= weight;
+        weight = (signal * 1.8).clamp(0.15, 1.0);
+        sum += signal * amp;
+        norm += amp;
+        amp *= 0.5;
+        freq *= 2.11;
+    }
+    if norm > 0.0 {
+        (sum / norm).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}

@@ -53,6 +53,19 @@ pub fn face_uv_to_sphere(face: CubeFace, u: f64, v: f64) -> DVec3 {
     raw.normalize()
 }
 
+/// Great-circle distance in km between two unit-sphere directions on a planet of `radius_km`.
+pub fn great_circle_distance_km(a: DVec3, b: DVec3, radius_km: f64) -> f64 {
+    a.normalize().dot(b.normalize()).clamp(-1.0, 1.0).acos() * radius_km
+}
+
+/// Converts a unit-sphere direction to `(lat_deg, lon_deg)`.
+pub fn dir_to_lat_lon(dir: DVec3) -> (f64, f64) {
+    let d = dir.normalize();
+    let lat = d.y.clamp(-1.0, 1.0).asin().to_degrees();
+    let lon = d.z.atan2(d.x).to_degrees();
+    (lat, lon)
+}
+
 /// Inverse equiangular cubed-sphere projection from a unit vector on `S^2` to `(face, u, v)` with `u, v in [-1, 1]`.
 pub fn sphere_to_face_uv(p: DVec3) -> (CubeFace, f64, f64) {
     let ax = p.x.abs();

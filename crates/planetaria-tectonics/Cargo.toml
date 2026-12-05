@@ -9,4 +9,7 @@ license.workspace = true
 glam.workspace = true
 rayon.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+bincode.workspace = true
+directories.workspace = true
 planetaria-core = { path = "../planetaria-core" }

@@ -26,7 +26,7 @@ jobs:
         run: cargo clippy -p planetaria-core -p planetaria-tectonics --all-targets -- -D warnings
 
   build-windows:
-    name: Test, Clippy & Build (windows-latest)
+    name: Test, Clippy & Build Installer (windows-latest)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -40,13 +40,20 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build release binary
         run: cargo build --release -p planetaria-app
-      - name: Package artifact
+      - name: Package binary & Windows installer
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist
           Copy-Item target/release/planetaria-app.exe dist/Planetaria.exe
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) {
+            choco install innosetup -y
+          }
+          & $iscc installer/Planetaria.iss
       - uses: actions/upload-artifact@v4
         with:
           name: Planetaria-windows-x86_64
-          path: dist/Planetaria.exe
+          path: |
+            dist/Planetaria.exe
+            dist/Planetaria-Setup.exe
           retention-days: 14

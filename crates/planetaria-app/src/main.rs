@@ -17,7 +17,10 @@ use planetaria_tectonics::{
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use updater::{download_and_install_update, spawn_update_check, UpdateStatus};
+use updater::{
+    cleanup_old_exe, install_downloaded_update, restart_application, spawn_update_check,
+    start_download, UpdateStatus,
+};
 
 // Palette steered by menu.png + Google Earth dark slate aesthetic
 const BG_CHROME: egui::Color32 = egui::Color32::from_rgb(42, 45, 50);
@@ -487,7 +490,7 @@ impl PlanetariaApp {
         });
     }
 
-    fn ui_update_banner(&mut self, ui: &mut egui::Ui) {
+    fn ui_update_banner(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let snapshot = self
             .update_status
             .lock()
@@ -498,18 +501,20 @@ impl PlanetariaApp {
             UpdateStatus::Available {
                 version,
                 download_url,
+                size_bytes,
             } => {
                 egui::Frame::none()
                     .fill(TEAL_FILL)
                     .stroke(egui::Stroke::new(1.2_f32, TEAL_BORDER))
                     .rounding(8.0)
-                    .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                    .inner_margin(egui::Margin::symmetric(14.0, 9.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "New version {} is available!",
-                                    version
+                                    "Update available: {} ({})",
+                                    version,
+                                    format_bytes(size_bytes)
                                 ))
                                 .strong()
                                 .color(TEXT_LIGHT),
@@ -517,10 +522,11 @@ impl PlanetariaApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.button("Download & Install Update").clicked() {
-                                        download_and_install_update(
+                                    if ui.button("Download & Install").clicked() {
+                                        start_download(
                                             version,
                                             download_url,
+                                            size_bytes,
                                             Arc::clone(&self.update_status),
                                         );
                                     }
@@ -530,19 +536,133 @@ impl PlanetariaApp {
                     });
                 ui.add_space(10.0);
             }
-            UpdateStatus::Downloading { version } => {
+            UpdateStatus::Downloading {
+                version,
+                downloaded,
+                total,
+            } => {
+                ctx.request_repaint();
+                let pct = if total > 0 {
+                    (downloaded as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 egui::Frame::none()
                     .fill(BG_SEARCH)
+                    .stroke(egui::Stroke::new(1.0_f32, TEAL_BORDER))
                     .rounding(8.0)
-                    .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                    .inner_margin(egui::Margin::symmetric(14.0, 9.0))
                     .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Downloading Planetaria {} installer... app will restart automatically.",
-                                version
-                            ))
-                            .color(TEAL_BORDER),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("Downloading {}...", version))
+                                    .color(TEXT_LIGHT),
+                            );
+                            ui.add(
+                                egui::ProgressBar::new(pct)
+                                    .desired_width(320.0)
+                                    .text(format!(
+                                        "{:.0}% ({} / {})",
+                                        pct * 100.0,
+                                        format_bytes(downloaded),
+                                        format_bytes(total)
+                                    )),
+                            );
+                        });
+                    });
+                ui.add_space(10.0);
+            }
+            UpdateStatus::ReadyToInstall { version, temp_path } => {
+                egui::Frame::none()
+                    .fill(TEAL_FILL)
+                    .stroke(egui::Stroke::new(1.4_f32, GOLD_ACCENT))
+                    .rounding(8.0)
+                    .inner_margin(egui::Margin::symmetric(14.0, 9.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Planetaria {} is downloaded and ready to install.",
+                                    version
+                                ))
+                                .strong()
+                                .color(TEXT_LIGHT),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new("Install")
+                                            .strong()
+                                            .color(BG_SPACE),
+                                    )
+                                    .fill(GOLD_ACCENT)
+                                    .rounding(6.0)
+                                    .min_size(egui::vec2(90.0, 26.0));
+                                    if ui.add(btn).clicked() {
+                                        install_downloaded_update(
+                                            version,
+                                            temp_path,
+                                            Arc::clone(&self.update_status),
+                                        );
+                                    }
+                                },
+                            );
+                        });
+                    });
+                ui.add_space(10.0);
+            }
+            UpdateStatus::Installed { version } => {
+                egui::Frame::none()
+                    .fill(TEAL_FILL)
+                    .stroke(egui::Stroke::new(1.2_f32, TEAL_BORDER))
+                    .rounding(8.0)
+                    .inner_margin(egui::Margin::symmetric(14.0, 9.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Planetaria {} installed! Restart to launch the new version.",
+                                    version
+                                ))
+                                .strong()
+                                .color(TEXT_LIGHT),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Restart Now").clicked() {
+                                        restart_application();
+                                    }
+                                },
+                            );
+                        });
+                    });
+                ui.add_space(10.0);
+            }
+            UpdateStatus::Failed(err) => {
+                egui::Frame::none()
+                    .fill(BG_SEARCH)
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::LIGHT_RED))
+                    .rounding(8.0)
+                    .inner_margin(egui::Margin::symmetric(14.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(
+                                egui::Color32::LIGHT_RED,
+                                format!("Update error: {err}"),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Dismiss").clicked() {
+                                        if let Ok(mut g) = self.update_status.lock() {
+                                            *g = UpdateStatus::UpToDate;
+                                        }
+                                    }
+                                },
+                            );
+                        });
                     });
                 ui.add_space(10.0);
             }
@@ -560,9 +680,12 @@ impl PlanetariaApp {
         {
             UpdateStatus::Checking => "Checking for updates...".to_string(),
             UpdateStatus::UpToDate => format!("v{} (Up to date)", env!("CARGO_PKG_VERSION")),
-            UpdateStatus::Available { version, .. } => format!("Update {} ready", version),
+            UpdateStatus::Available { version, .. } => format!("{} available", version),
             UpdateStatus::Downloading { .. } => "Downloading update...".to_string(),
-            UpdateStatus::Failed(_) => format!("v{} (Offline)", env!("CARGO_PKG_VERSION")),
+            UpdateStatus::ReadyToInstall { version, .. } => format!("{} ready to install", version),
+            UpdateStatus::Installing { version } => format!("Installing {}...", version),
+            UpdateStatus::Installed { version } => format!("{} installed", version),
+            UpdateStatus::Failed(_) => format!("v{} (Check failed)", env!("CARGO_PKG_VERSION")),
         };
 
         egui::SidePanel::left("menu_sidebar")
@@ -644,7 +767,7 @@ impl PlanetariaApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(BG_CHROME).inner_margin(12.0))
             .show(ctx, |ui| {
-                self.ui_update_banner(ui);
+                self.ui_update_banner(ctx, ui);
 
                 ui.horizontal(|ui| {
                     egui::Frame::none()
@@ -2156,10 +2279,59 @@ impl eframe::App for PlanetariaApp {
             AppScreen::Simulating => self.ui_simulating(ctx),
             AppScreen::Explorer => self.ui_explorer(ctx, frame),
         }
+
+        // Grey out the entire window while installing the downloaded update
+        let installing_ver = self.update_status.lock().ok().and_then(|g| {
+            if let UpdateStatus::Installing { version } = &*g {
+                Some(version.clone())
+            } else {
+                None
+            }
+        });
+        if let Some(ver) = installing_ver {
+            ctx.request_repaint();
+            let screen_rect = ctx.screen_rect();
+            let layer_id = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("install_dim"));
+            let painter = ctx.layer_painter(layer_id);
+            painter.rect_filled(
+                screen_rect,
+                0.0,
+                egui::Color32::from_rgba_unmultiplied(12, 14, 18, 185),
+            );
+            egui::Area::new(egui::Id::new("install_modal"))
+                .order(egui::Order::Tooltip)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(BG_PANEL)
+                        .stroke(egui::Stroke::new(1.5_f32, TEAL_BORDER))
+                        .rounding(12.0)
+                        .inner_margin(28.0)
+                        .show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.add(egui::Spinner::new().size(32.0));
+                                ui.add_space(12.0);
+                                ui.label(
+                                    egui::RichText::new(format!("Installing Planetaria {}...", ver))
+                                        .size(18.0)
+                                        .strong()
+                                        .color(TEXT_LIGHT),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new("Updating executable in place, please wait.")
+                                        .size(13.0)
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                        });
+                });
+        }
     }
 }
 
 fn main() -> eframe::Result<()> {
+    cleanup_old_exe();
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()

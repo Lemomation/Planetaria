@@ -123,18 +123,45 @@ impl TectonicTimeline {
                 && config.continental_fraction <= 0.001);
         let relief_scale = (differentiation.max_relief_km / 20.0).clamp(0.45, 2.0) as f32;
 
-        // Precompute static 3D continental noise pattern attached gently per plate frame
+        // Precompute multi-scale 3D warped noise patterns for organic archipelagos, straits & ridges
         let macro_noise: Vec<f32> = dirs
             .par_iter()
-            .map(|&d| fbm_3d(d * 2.4, seed_noise + 47, 3) as f32)
+            .map(|&d| {
+                let warp = DVec3::new(
+                    fbm_3d(d * 3.1, seed_noise + 19, 3),
+                    fbm_3d(d * 3.1, seed_noise + 59, 3),
+                    fbm_3d(d * 3.1, seed_noise + 83, 3),
+                ) * 0.28;
+                let w = (d + warp).normalize();
+                (fbm_3d(w * 2.5, seed_noise + 47, 4) * 0.78
+                    + fbm_3d(d * 5.2, seed_noise + 131, 3) * 0.28) as f32
+            })
             .collect();
         let coast_noise: Vec<f32> = dirs
             .par_iter()
-            .map(|&d| fbm_3d_gain(d * 6.2, seed_noise + 503, 4, 0.62) as f32)
+            .map(|&d| fbm_3d_gain(d * 7.8, seed_noise + 503, 5, 0.64) as f32)
             .collect();
         let ridge_noise: Vec<f32> = dirs
             .par_iter()
             .map(|&d| ridged_fbm_3d(d * 10.5, seed_noise + 313, 3) as f32)
+            .collect();
+        let hotspot_chain: Vec<f32> = dirs
+            .par_iter()
+            .map(|&d| {
+                let warp = DVec3::new(
+                    fbm_3d(d * 4.5, seed_noise + 701, 2),
+                    fbm_3d(d * 4.5, seed_noise + 709, 2),
+                    fbm_3d(d * 4.5, seed_noise + 719, 2),
+                ) * 0.22;
+                let w = (d + warp).normalize();
+                let r = ridged_fbm_3d(w * 8.5, seed_noise + 733, 4);
+                let mask = fbm_3d(d * 2.8, seed_noise + 743, 2);
+                if r > 0.70 && mask > 0.05 {
+                    ((r - 0.70) * 3.2 * (0.4 + mask)) as f32
+                } else {
+                    0.0
+                }
+            })
             .collect();
 
         let nbrs = TectonicWorld::build_neighbor_table(&dirs, macro_res);
@@ -205,11 +232,15 @@ impl TectonicTimeline {
                                                 || (pb.crust_type == CrustType::Oceanic
                                                     && pa.id < pb.id))
                                         {
-                                            let arc_dir = (n_dir + normal * (step_uv * 2.2)).normalize();
-                                            let arc_idx =
-                                                TectonicWorld::dir_to_cell_index(arc_dir, macro_res);
-                                            inst_arc[arc_idx] =
-                                                inst_arc[arc_idx].max((conv.min(1.0) as f32) * 0.65);
+                                            let base_conv = conv.min(1.0) as f32;
+                                            for (band_mul, band_w) in [(1.8, 0.55), (3.0, 0.85), (4.4, 0.45)] {
+                                                let arc_dir = (n_dir + normal * (step_uv * band_mul)).normalize();
+                                                let arc_idx =
+                                                    TectonicWorld::dir_to_cell_index(arc_dir, macro_res);
+                                                let mod_v = 0.50 + ridge_noise[arc_idx] * 0.90;
+                                                inst_arc[arc_idx] = inst_arc[arc_idx]
+                                                    .max(base_conv * band_w * mod_v);
+                                            }
                                         }
                                     } else if conv < -0.10 && (-conv) > max_abs {
                                         max_abs = -conv;
@@ -248,25 +279,31 @@ impl TectonicTimeline {
                 } else {
                     0.0
                 };
-                acc_orogen[i] = (acc_orogen[i] * 0.88 + build + inst_arc[i] * 0.25).clamp(0.0, 1.8);
+                acc_orogen[i] =
+                    (acc_orogen[i] * 0.88 + build + inst_arc[i] * 0.42).clamp(0.0, 1.9);
             }
 
-            // Build landness + fast preview heightmap for this timeline epoch
+            // Build landness + archipelago arcs + fast preview heightmap for this timeline epoch
             let mut landness: Vec<f32> = (0..total)
                 .into_par_iter()
                 .map(|i| {
                     let plate = &plates[plate_ids[i] as usize];
                     let base = match plate.crust_type {
-                        CrustType::Continental => 0.90,
-                        CrustType::Oceanic => -0.68,
+                        CrustType::Continental => 0.88,
+                        CrustType::Oceanic => -0.64,
                         CrustType::FluidBand => 0.0,
                     };
-                    base + macro_noise[i] * 0.42 + acc_orogen[i] * 0.48
+                    let arc_island = if plate.crust_type == CrustType::Oceanic {
+                        inst_arc[i] * 1.15 + hotspot_chain[i] * 0.95
+                    } else {
+                        0.0
+                    };
+                    base + macro_noise[i] * 0.48 + acc_orogen[i] * 0.50 + arc_island
                 })
                 .collect();
 
-            for _ in 0..4 {
-                landness = TectonicWorld::diffuse_scalar_field(&landness, &dirs, macro_res, 0.58);
+            for _ in 0..3 {
+                landness = TectonicWorld::diffuse_scalar_field(&landness, &dirs, macro_res, 0.60);
             }
 
             let mut sorted = landness.clone();
@@ -283,9 +320,9 @@ impl TectonicTimeline {
             if !pure_ocean {
                 for i in 0..total {
                     let dist = (landness[i] - est_t).abs();
-                    if dist < 0.70 {
-                        let coast_w = 1.0 - dist / 0.70;
-                        landness[i] += 0.34 * coast_w * coast_noise[i];
+                    if dist < 0.88 {
+                        let coast_w = (1.0 - dist / 0.88).powf(0.85);
+                        landness[i] += 0.44 * coast_w * coast_noise[i];
                     }
                 }
             }

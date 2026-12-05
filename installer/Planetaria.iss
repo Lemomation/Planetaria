@@ -1,7 +1,7 @@
 [Setup]
 AppId={{8D6E4A29-9F42-4B7E-A71C-3E5B9A1D4E02}
 AppName=Planetaria
-AppVersion=0.10.1
+AppVersion=0.11.0
 AppPublisher=Lemomation
 AppPublisherURL=https://github.com/Lemomation/Planetaria
 DefaultDirName={autopf}\Planetaria

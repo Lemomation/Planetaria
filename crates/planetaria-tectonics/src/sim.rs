@@ -315,20 +315,37 @@ impl TectonicWorld {
                 if pure_ocean {
                     return base.min(-0.5);
                 }
-                let coast_band = (1.0 - (base.abs() / 0.85).clamp(0.0, 1.0)).powi(2) as f64;
-                let fret = fbm_3d_gain(dir * 18.0, seed_noise + 911, 4, 0.62) * 0.24 * coast_band;
-                let stress = epoch.macro_cells[Self::dir_to_cell_index(dir, macro_res)]
-                    .stress
-                    .max(0.0) as f64;
-                let ridge_detail = if base > 0.2 {
-                    (ridged_fbm_3d(dir * 26.0, seed_noise + 1409, 3) - 0.35)
-                        * 0.42
-                        * ((base / 2.2).clamp(0.0, 1.0) as f64)
-                        * (0.4 + stress * 0.9)
+                let coast_band = (1.0 - (base.abs() / 0.95).clamp(0.0, 1.0)).powf(1.6) as f64;
+                let warp_p = DVec3::new(
+                    fbm_3d(dir * 6.5, seed_noise + 401, 2),
+                    fbm_3d(dir * 6.5, seed_noise + 409, 2),
+                    fbm_3d(dir * 6.5, seed_noise + 419, 2),
+                ) * 0.14;
+                let wdir = (dir + warp_p).normalize();
+                let fret = fbm_3d_gain(wdir * 16.0, seed_noise + 911, 5, 0.64) * 0.44 * coast_band;
+                // Subduction & shallow-shelf archipelago islets
+                let shelf_arch = if base > -0.75 && base < 0.25 {
+                    let island_r = ridged_fbm_3d(wdir * 24.0, seed_noise + 1103, 4);
+                    if island_r > 0.66 {
+                        (island_r - 0.66) * 1.45 * coast_band
+                    } else {
+                        0.0
+                    }
                 } else {
                     0.0
                 };
-                base + (fret + ridge_detail) as f32
+                let stress = epoch.macro_cells[Self::dir_to_cell_index(dir, macro_res)]
+                    .stress
+                    .max(0.0) as f64;
+                let ridge_detail = if base > 0.15 {
+                    (ridged_fbm_3d(wdir * 26.0, seed_noise + 1409, 4) - 0.34)
+                        * 0.56
+                        * ((base / 2.0).clamp(0.0, 1.0) as f64)
+                        * (0.45 + stress * 0.95)
+                } else {
+                    0.0
+                };
+                base + (fret + shelf_arch + ridge_detail) as f32
             })
             .collect();
 
@@ -939,19 +956,9 @@ impl TectonicWorld {
     }
 
     fn step_tangent(face: CubeFace, u: f64, v: f64, du: f64, dv: f64) -> DVec3 {
-        let nu = u + du;
-        let nv = v + dv;
-        if nu.abs() <= 1.0 && nv.abs() <= 1.0 {
-            face_uv_to_sphere(face, nu, nv)
-        } else {
-            let p_c = face_uv_to_sphere(face, u, v);
-            let p_step = face_uv_to_sphere(
-                face,
-                u.clamp(-0.99, 0.99) + du * 0.5,
-                v.clamp(-0.99, 0.99) + dv * 0.5,
-            );
-            (p_c + (p_step - p_c) * 2.0).normalize()
-        }
+        let nu = (u + du).clamp(-1.85, 1.85);
+        let nv = (v + dv).clamp(-1.85, 1.85);
+        face_uv_to_sphere(face, nu, nv)
     }
 
     pub(crate) fn assign_plates(dirs: &[DVec3], plates: &[TectonicPlate], seed: u64) -> Vec<u16> {
@@ -1211,10 +1218,27 @@ impl TectonicWorld {
             if cx >= 0 && cy >= 0 && (cx as usize) < res && (cy as usize) < res {
                 field[face.index() * stride + (cy as usize) * res + (cx as usize)]
             } else {
+                // Exact spherical continuation across cube-face borders + smooth bilinear sample
                 let nu = ((cx as f64 + 0.5) / r_f) * 2.0 - 1.0;
                 let nv = ((cy as f64 + 0.5) / r_f) * 2.0 - 1.0;
-                let nd = Self::step_tangent(face, u, v, nu - u, nv - v);
-                field[Self::dir_to_cell_index(nd, res)]
+                let nd = face_uv_to_sphere(face, nu.clamp(-1.85, 1.85), nv.clamp(-1.85, 1.85));
+                let (nf, nfu, nfv) = sphere_to_face_uv(nd);
+                let nfx_g = ((nfu + 1.0) * 0.5 * r_f - 0.5).clamp(0.0, r_f - 1.001);
+                let nfy_g = ((nfv + 1.0) * 0.5 * r_f - 0.5).clamp(0.0, r_f - 1.001);
+                let x_a = nfx_g.floor() as usize;
+                let y_a = nfy_g.floor() as usize;
+                let x_b = (x_a + 1).min(res - 1);
+                let y_b = (y_a + 1).min(res - 1);
+                let tx = (nfx_g - x_a as f64) as f32;
+                let ty = (nfy_g - y_a as f64) as f32;
+                let f_off = nf.index() * stride;
+                let s00 = field[f_off + y_a * res + x_a];
+                let s10 = field[f_off + y_a * res + x_b];
+                let s01 = field[f_off + y_b * res + x_a];
+                let s11 = field[f_off + y_b * res + x_b];
+                let top = s00 + (s10 - s00) * tx;
+                let bot = s01 + (s11 - s01) * tx;
+                top + (bot - top) * ty
             }
         };
 
@@ -1669,20 +1693,39 @@ impl TectonicWorld {
         }
     }
 
-    /// A* Seaward River Pathfinding -> Smooth Cubic Bezier Curve (`RiverPath`) or closed-basin `LakeBasin`.
+    /// A* Seaward & Tributary-Confluence River Pathfinding -> Smooth Cubic Bezier Curve (`RiverPath`)
+    /// or true endorheic closed-basin `LakeBasin`.
     pub fn carve_river_from_source(&mut self, start_dir: DVec3) {
         let start_dir = start_dir.normalize();
         let (start_e, _, _) = self.sample_bicubic_or_smooth(start_dir);
-        if start_e <= 0.0 {
+        if start_e <= 0.02 {
             return;
         }
 
         let start_macro_idx = Self::dir_to_cell_index(start_dir, self.macro_res);
         self.cells[start_macro_idx].water_flow = 0.75;
 
-        let vres = self.resolution.clamp(48, 256);
+        let vres = self.resolution.clamp(64, 192);
         let start_key = Self::dir_to_cell_index(start_dir, vres);
         let vtotal = 6 * vres * vres;
+
+        // Tag existing rivers & lakes on the routing grid so new rivers join downstream channels cleanly
+        let mut water_target_pt: HashMap<usize, (DVec3, bool)> = HashMap::new();
+        for r in &self.rivers {
+            for &pt in &r.points {
+                let k = Self::dir_to_cell_index(pt, vres);
+                water_target_pt.entry(k).or_insert((pt, false));
+            }
+        }
+        for lake in &self.lakes {
+            let lk = Self::dir_to_cell_index(lake.center, vres);
+            water_target_pt.entry(lk).or_insert((lake.center, true));
+        }
+
+        // Don't start directly on top of an existing river confluence
+        if water_target_pt.contains_key(&start_key) {
+            return;
+        }
 
         let mut g_cost: HashMap<usize, f32> = HashMap::new();
         let mut parent: HashMap<usize, usize> = HashMap::new();
@@ -1692,27 +1735,36 @@ impl TectonicWorld {
         g_cost.insert(start_key, 0.0);
         node_dir.insert(start_key, start_dir);
         heap.push(Reverse(OrdCell {
-            key: start_e.max(0.0) * 0.3,
+            key: start_e.max(0.0) * 0.55,
             idx: start_key,
         }));
 
         let step_uv = 2.0 / vres as f64;
         let mut finish_key = start_key;
-        let mut reached_sea = false;
+        let mut reached_outlet = false;
+        let mut join_confluence: Option<DVec3> = None;
         let mut lowest_key = start_key;
         let mut lowest_e = start_e;
 
         let mut pops = 0usize;
         while let Some(Reverse(OrdCell { idx: cur_key, .. })) = heap.pop() {
-            if pops >= 2400 {
+            if pops >= 24_000 {
                 break;
             }
             pops += 1;
             let cur_dir = node_dir[&cur_key];
+            if pops > 3 {
+                if let Some(&(target_pt, _is_lake)) = water_target_pt.get(&cur_key) {
+                    finish_key = cur_key;
+                    reached_outlet = true;
+                    join_confluence = Some(target_pt);
+                    break;
+                }
+            }
             let (cur_e, _, _) = self.sample_bicubic_or_smooth(cur_dir);
             if cur_e <= -0.02 {
                 finish_key = cur_key;
-                reached_sea = true;
+                reached_outlet = true;
                 break;
             }
             if cur_e < lowest_e {
@@ -1740,14 +1792,19 @@ impl TectonicWorld {
                 let (nb_e, _, _) = self.sample_bicubic_or_smooth(nb_dir);
                 let climb = (nb_e - cur_e).max(0.0);
                 let drop = (cur_e - nb_e).max(0.0);
-                let step_w = (0.015 + climb * 22.0 - drop * 0.08).max(0.002);
+                // Deterministic micro-meander so flat plains curve organically rather than running ruler-straight
+                let meander = (((nb_key as u64).wrapping_mul(6364136223846793005) >> 48) as f32 / 65535.0)
+                    * 0.008;
+                let diag = if du.abs() > 0.5 && dv.abs() > 0.5 { 1.06 } else { 1.0 };
+                let step_w =
+                    ((0.012 + meander) * diag + climb * 45.0 - drop * 0.22).max(0.002);
                 let ng = cur_g + step_w;
 
                 if g_cost.get(&nb_key).is_none_or(|&prev| ng < prev) {
                     g_cost.insert(nb_key, ng);
                     parent.insert(nb_key, cur_key);
                     node_dir.insert(nb_key, nb_dir);
-                    let f = ng + nb_e.max(0.0) * 0.32;
+                    let f = ng + nb_e.max(0.0) * 0.55;
                     heap.push(Reverse(OrdCell {
                         key: f,
                         idx: nb_key,
@@ -1756,22 +1813,27 @@ impl TectonicWorld {
             }
         }
 
-        let end_key = if reached_sea { finish_key } else { lowest_key };
+        let end_key = if reached_outlet { finish_key } else { lowest_key };
         let mut chain = Vec::new();
         let mut cursor = end_key;
         chain.push(node_dir[&cursor]);
         while let Some(&prev) = parent.get(&cursor) {
             chain.push(node_dir[&prev]);
             cursor = prev;
-            if chain.len() > 600 {
+            if chain.len() > 2400 {
                 break;
             }
         }
         chain.reverse();
+        if let Some(conf_pt) = join_confluence {
+            if chain.last().is_none_or(|&last| last.distance(conf_pt) > 1e-4) {
+                chain.push(conf_pt);
+            }
+        }
 
-        if !reached_sea {
+        if !reached_outlet && lowest_e > 0.05 {
             let basin_dir = node_dir[&end_key];
-            let rad = (2.2 / self.macro_res as f64).clamp(0.014, 0.040);
+            let rad = (2.2 / self.macro_res as f64).clamp(0.014, 0.036);
             self.lakes.push(LakeBasin {
                 center: basin_dir,
                 radius_rad: rad,
@@ -1791,7 +1853,7 @@ impl TectonicWorld {
                     ctrl.push(last);
                 }
             }
-            let smooth = Self::eval_cubic_bezier_chain(&ctrl, 4);
+            let smooth = Self::eval_cubic_bezier_chain(&ctrl, 6);
             let sum: DVec3 = smooth.iter().copied().sum();
             let center = sum.normalize_or_zero();
             let min_dot = smooth
@@ -1802,7 +1864,7 @@ impl TectonicWorld {
                 points: smooth,
                 center,
                 cos_bound: min_dot,
-                width_km: 12.0,
+                width_km: 8.5,
             });
         }
     }
@@ -1828,7 +1890,10 @@ impl TectonicWorld {
                     + c1 * (3.0 * u * u * t)
                     + c2 * (3.0 * u * t * t)
                     + p2 * (t * t * t);
-                out.push(pt.normalize());
+                let pn = pt.normalize();
+                if out.last().is_none_or(|&prev: &DVec3| prev.distance(pn) > 1e-5) {
+                    out.push(pn);
+                }
             }
         }
         out

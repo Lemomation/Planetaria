@@ -277,6 +277,8 @@ struct PlanetariaApp {
     draft_resolution: usize,
     sim_job: Option<Arc<Mutex<SimJobState>>>,
     timeline_state: Option<TimelineState>,
+    timeline_split_view: bool,
+    timeline_tectonic_mode: ViewMode,
 
     // Explorer state
     renderer: Option<StreamedGlobeRenderer>,
@@ -346,6 +348,8 @@ impl PlanetariaApp {
             draft_resolution: 512,
             sim_job: None,
             timeline_state: None,
+            timeline_split_view: true,
+            timeline_tectonic_mode: ViewMode::Plates,
             renderer,
             active: None,
             view_mode: ViewMode::Terrain,
@@ -510,7 +514,7 @@ impl PlanetariaApp {
     fn camera_params(&self) -> (Vec3, f32, f64) {
         let phys_dist = (1.0 + self.zoom_level).max(1.045);
         let fov_deg = if self.zoom_level < 0.18 {
-            45.0 * (self.zoom_level / 0.18).clamp(0.22, 1.0)
+            45.0 * (self.zoom_level / 0.18).clamp(0.10, 1.0)
         } else {
             45.0
         };
@@ -1613,17 +1617,63 @@ impl PlanetariaApp {
                         }
 
                         ui.add_space(10.0);
-                        let layer_btn = egui::Button::new(
-                            egui::RichText::new(format!("Layer: {}", self.view_mode.label()))
-                                .size(12.5)
-                                .color(TEXT_LIGHT),
+                        let split_btn = egui::Button::new(
+                            egui::RichText::new(if self.timeline_split_view {
+                                "Split View: ON"
+                            } else {
+                                "Split View: OFF"
+                            })
+                            .size(12.5)
+                            .color(TEXT_LIGHT),
                         )
-                        .fill(BG_PANEL)
+                        .fill(if self.timeline_split_view {
+                            TEAL_FILL
+                        } else {
+                            BG_PANEL
+                        })
                         .stroke(egui::Stroke::new(1.2_f32, TEAL_BORDER))
                         .rounding(14.0)
-                        .min_size(egui::vec2(115.0, 30.0));
-                        if ui.add(layer_btn).clicked() {
-                            self.view_mode = self.view_mode.next();
+                        .min_size(egui::vec2(118.0, 30.0));
+                        if ui.add(split_btn).clicked() {
+                            self.timeline_split_view = !self.timeline_split_view;
+                        }
+
+                        ui.add_space(8.0);
+                        if self.timeline_split_view {
+                            let right_lbl = match self.timeline_tectonic_mode {
+                                ViewMode::Stress => "Right: Stress",
+                                _ => "Right: Plates",
+                            };
+                            let right_btn = egui::Button::new(
+                                egui::RichText::new(right_lbl)
+                                    .size(12.5)
+                                    .color(TEXT_LIGHT),
+                            )
+                            .fill(BG_PANEL)
+                            .stroke(egui::Stroke::new(1.2_f32, TEAL_BORDER))
+                            .rounding(14.0)
+                            .min_size(egui::vec2(112.0, 30.0));
+                            if ui.add(right_btn).clicked() {
+                                self.timeline_tectonic_mode =
+                                    if self.timeline_tectonic_mode == ViewMode::Plates {
+                                        ViewMode::Stress
+                                    } else {
+                                        ViewMode::Plates
+                                    };
+                            }
+                        } else {
+                            let layer_btn = egui::Button::new(
+                                egui::RichText::new(format!("Layer: {}", self.view_mode.label()))
+                                    .size(12.5)
+                                    .color(TEXT_LIGHT),
+                            )
+                            .fill(BG_PANEL)
+                            .stroke(egui::Stroke::new(1.2_f32, TEAL_BORDER))
+                            .rounding(14.0)
+                            .min_size(egui::vec2(115.0, 30.0));
+                            if ui.add(layer_btn).clicked() {
+                                self.view_mode = self.view_mode.next();
+                            }
                         }
                     });
                 });
@@ -1721,66 +1771,187 @@ impl PlanetariaApp {
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 0.0, BG_SPACE);
 
-                let aspect = (rect.width() / rect.height().max(1.0)).max(0.1);
                 let (eye, fov_rad, fov_scale) = self.camera_params();
                 let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
-                let proj = Mat4::perspective_rh(fov_rad, aspect, 0.005, 20.0);
-                let mvp = proj * view;
 
-                self.draw_starfield(&painter, rect, eye, proj);
+                if self.timeline_split_view {
+                    let mid_x = rect.center().x;
+                    let left_rect = egui::Rect::from_min_max(
+                        rect.min,
+                        egui::pos2(mid_x, rect.max.y),
+                    );
+                    let right_rect = egui::Rect::from_min_max(
+                        egui::pos2(mid_x, rect.min.y),
+                        rect.max,
+                    );
+                    let half_aspect =
+                        (left_rect.width() / left_rect.height().max(1.0)).max(0.1);
+                    let proj_half = Mat4::perspective_rh(fov_rad, half_aspect, 0.005, 20.0);
+                    let mvp_half = proj_half * view;
 
-                if response.dragged_by(egui::PointerButton::Primary)
-                    || response.dragged_by(egui::PointerButton::Secondary)
-                    || response.dragged_by(egui::PointerButton::Middle)
-                {
-                    let delta = response.drag_delta();
-                    let orbit_scale = (self.zoom_level * 0.45 / fov_scale as f32).clamp(0.01, 1.0);
-                    self.yaw -= delta.x * 0.007 * orbit_scale;
-                    self.pitch = (self.pitch + delta.y * 0.007 * orbit_scale).clamp(-1.48, 1.48);
-                }
-                if response.hovered() {
-                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                    if scroll.abs() > 0.1 {
-                        let step = self.zoom_level.max(0.025) * 0.003;
-                        self.zoom_level = (self.zoom_level - scroll * step).clamp(0.025, 5.0);
+                    self.draw_starfield(&painter, left_rect, eye, proj_half);
+                    self.draw_starfield(&painter, right_rect, eye, proj_half);
+
+                    if response.dragged_by(egui::PointerButton::Primary)
+                        || response.dragged_by(egui::PointerButton::Secondary)
+                        || response.dragged_by(egui::PointerButton::Middle)
+                    {
+                        let delta = response.drag_delta();
+                        let orbit_scale =
+                            (self.zoom_level * 0.45 / fov_scale as f32).clamp(0.01, 1.0);
+                        self.yaw -= delta.x * 0.007 * orbit_scale;
+                        self.pitch =
+                            (self.pitch + delta.y * 0.007 * orbit_scale).clamp(-1.48, 1.48);
                     }
-                }
+                    if response.hovered() {
+                        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                        if scroll.abs() > 0.1 {
+                            let step = self.zoom_level.max(0.014) * 0.003;
+                            self.zoom_level = (self.zoom_level - scroll * step).clamp(0.014, 5.0);
+                        }
+                    }
 
-                if let (Some(ts), Some(renderer), Some(wgpu_state)) = (
-                    &mut self.timeline_state,
-                    &mut self.renderer,
-                    frame.wgpu_render_state(),
-                ) {
-                    if ts.uploaded_epoch != ts.epoch_idx {
-                        let ep = &ts.timeline.epochs[ts.epoch_idx];
-                        renderer.upload_timeline_epoch(
+                    if let (Some(ts), Some(renderer), Some(wgpu_state)) = (
+                        &mut self.timeline_state,
+                        &mut self.renderer,
+                        frame.wgpu_render_state(),
+                    ) {
+                        if ts.uploaded_epoch != ts.epoch_idx {
+                            let ep = &ts.timeline.epochs[ts.epoch_idx];
+                            renderer.upload_timeline_epoch(
+                                wgpu_state,
+                                ts.timeline.macro_res,
+                                &ep.heights_km,
+                                &ep.macro_cells,
+                                &ep.plates,
+                            );
+                            ts.uploaded_epoch = ts.epoch_idx;
+                        }
+                        let ppp = ctx.pixels_per_point();
+                        let px_w = (rect.width() * ppp).round() as u32;
+                        let px_h = (rect.height() * ppp).round() as u32;
+                        renderer.ensure_size(wgpu_state, px_w, px_h);
+                        renderer.render_split_frame(
                             wgpu_state,
-                            ts.timeline.macro_res,
-                            &ep.heights_km,
-                            &ep.macro_cells,
-                            &ep.plates,
+                            mvp_half,
+                            (eye.normalize() + Vec3::new(0.45, 0.55, 0.25)).normalize(),
+                            eye,
+                            ts.timeline.config.archetype,
+                            ViewMode::Terrain,
+                            self.timeline_tectonic_mode,
+                            ts.timeline.config.radius_km as f32,
+                            ts.timeline.config.seed,
+                            0.85,
                         );
-                        ts.uploaded_epoch = ts.epoch_idx;
+                        painter.image(
+                            renderer.offscreen.egui_tex_id,
+                            rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
                     }
-                    let ppp = ctx.pixels_per_point();
-                    let px_w = (rect.width() * ppp).round() as u32;
-                    let px_h = (rect.height() * ppp).round() as u32;
-                    renderer.ensure_size(wgpu_state, px_w, px_h);
-                    renderer.render_frame(
-                        wgpu_state,
-                        mvp,
-                        (eye.normalize() + Vec3::new(0.45, 0.55, 0.25)).normalize(),
-                        eye,
-                        ts.timeline.config.archetype,
-                        self.view_mode,
-                        &[],
+
+                    painter.line_segment(
+                        [egui::pos2(mid_x, rect.top()), egui::pos2(mid_x, rect.bottom())],
+                        egui::Stroke::new(1.5, TEAL_BORDER.linear_multiply(0.55)),
                     );
-                    painter.image(
-                        renderer.offscreen.egui_tex_id,
-                        rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE,
+                    let badge = |pos: egui::Pos2, text: &str| {
+                        let b_rect = egui::Rect::from_min_size(pos, egui::vec2(170.0, 24.0));
+                        painter.rect_filled(
+                            b_rect,
+                            6.0,
+                            egui::Color32::from_rgba_unmultiplied(18, 22, 28, 200),
+                        );
+                        painter.rect_stroke(
+                            b_rect,
+                            6.0,
+                            egui::Stroke::new(1.0, TEAL_BORDER.linear_multiply(0.5)),
+                        );
+                        painter.text(
+                            b_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            text,
+                            egui::FontId::proportional(11.5),
+                            TEXT_LIGHT,
+                        );
+                    };
+                    badge(
+                        egui::pos2(left_rect.left() + 14.0, left_rect.top() + 12.0),
+                        "CARTOGRAPHIC TERRAIN",
                     );
+                    let right_title = match self.timeline_tectonic_mode {
+                        ViewMode::Stress => "TECTONIC STRESS",
+                        _ => "TECTONIC PLATES",
+                    };
+                    badge(
+                        egui::pos2(right_rect.left() + 14.0, right_rect.top() + 12.0),
+                        right_title,
+                    );
+                } else {
+                    let aspect = (rect.width() / rect.height().max(1.0)).max(0.1);
+                    let proj = Mat4::perspective_rh(fov_rad, aspect, 0.005, 20.0);
+                    let mvp = proj * view;
+
+                    self.draw_starfield(&painter, rect, eye, proj);
+
+                    if response.dragged_by(egui::PointerButton::Primary)
+                        || response.dragged_by(egui::PointerButton::Secondary)
+                        || response.dragged_by(egui::PointerButton::Middle)
+                    {
+                        let delta = response.drag_delta();
+                        let orbit_scale =
+                            (self.zoom_level * 0.45 / fov_scale as f32).clamp(0.01, 1.0);
+                        self.yaw -= delta.x * 0.007 * orbit_scale;
+                        self.pitch =
+                            (self.pitch + delta.y * 0.007 * orbit_scale).clamp(-1.48, 1.48);
+                    }
+                    if response.hovered() {
+                        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                        if scroll.abs() > 0.1 {
+                            let step = self.zoom_level.max(0.014) * 0.003;
+                            self.zoom_level = (self.zoom_level - scroll * step).clamp(0.014, 5.0);
+                        }
+                    }
+
+                    if let (Some(ts), Some(renderer), Some(wgpu_state)) = (
+                        &mut self.timeline_state,
+                        &mut self.renderer,
+                        frame.wgpu_render_state(),
+                    ) {
+                        if ts.uploaded_epoch != ts.epoch_idx {
+                            let ep = &ts.timeline.epochs[ts.epoch_idx];
+                            renderer.upload_timeline_epoch(
+                                wgpu_state,
+                                ts.timeline.macro_res,
+                                &ep.heights_km,
+                                &ep.macro_cells,
+                                &ep.plates,
+                            );
+                            ts.uploaded_epoch = ts.epoch_idx;
+                        }
+                        let ppp = ctx.pixels_per_point();
+                        let px_w = (rect.width() * ppp).round() as u32;
+                        let px_h = (rect.height() * ppp).round() as u32;
+                        renderer.ensure_size(wgpu_state, px_w, px_h);
+                        renderer.render_frame(
+                            wgpu_state,
+                            mvp,
+                            (eye.normalize() + Vec3::new(0.45, 0.55, 0.25)).normalize(),
+                            eye,
+                            ts.timeline.config.archetype,
+                            self.view_mode,
+                            ts.timeline.config.radius_km as f32,
+                            ts.timeline.config.seed,
+                            0.85,
+                            &[],
+                        );
+                        painter.image(
+                            renderer.offscreen.egui_tex_id,
+                            rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                    }
                 }
             });
     }
@@ -2223,8 +2394,8 @@ impl PlanetariaApp {
                 if response.hovered() {
                     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                     if scroll.abs() > 0.1 {
-                        let step = self.zoom_level.max(0.025) * 0.003;
-                        self.zoom_level = (self.zoom_level - scroll * step).clamp(0.025, 5.0);
+                        let step = self.zoom_level.max(0.014) * 0.003;
+                        self.zoom_level = (self.zoom_level - scroll * step).clamp(0.014, 5.0);
                     }
                 }
 
@@ -2417,6 +2588,9 @@ impl PlanetariaApp {
                         eye,
                         active.world.config.archetype,
                         self.view_mode,
+                        active.world.config.radius_km as f32,
+                        active.world.config.seed,
+                        1.0,
                         &active.world.lakes,
                     );
 

@@ -60,6 +60,7 @@ struct GlobeUniforms {
     cam_pos: [f32; 4],
     atmo_color: [f32; 4],
     params: [f32; 4],
+    render_opts: [f32; 4],
     lake_meta: [u32; 4],
     lakes_pos: [[f32; 4]; MAX_LAKES_UNIFORM],
     lakes_lvl: [[f32; 4]; MAX_LAKES_UNIFORM],
@@ -72,6 +73,7 @@ struct Uniforms {
     cam_pos: vec4<f32>,
     atmo_color: vec4<f32>,
     params: vec4<f32>,
+    render_opts: vec4<f32>,
     lake_meta: vec4<u32>,
     lakes_pos: array<vec4<f32>, 32>,
     lakes_lvl: array<vec4<f32>, 32>,
@@ -183,20 +185,29 @@ fn catmull_weights(t: f32) -> vec4<f32> {
     );
 }
 
-fn fetch_cube_height(face: i32, cx: i32, cy: i32, res_i: i32, res_f: f32, cu_in: f32, cv_in: f32) -> f32 {
+fn fetch_cube_height(face: i32, cx: i32, cy: i32, res_i: i32, res_f: f32) -> f32 {
     if cx >= 0 && cy >= 0 && cx < res_i && cy < res_i {
         return textureLoad(height_cube, vec2<i32>(cx, cy), face, 0).r;
     }
-    let nu = ((f32(cx) + 0.5) / res_f) * 2.0 - 1.0;
-    let nv = ((f32(cy) + 0.5) / res_f) * 2.0 - 1.0;
-    let p_c = face_uv_to_sphere(face, cu_in, cv_in);
-    let p_s = face_uv_to_sphere(face, clamp(cu_in, -0.99, 0.99) + (nu - cu_in) * 0.5, clamp(cv_in, -0.99, 0.99) + (nv - cv_in) * 0.5);
-    let nd = normalize(p_c + (p_s - p_c) * 2.0);
+    // Exact spherical continuation across cube edges + smooth bilinear sample on neighbor face
+    let nu = clamp(((f32(cx) + 0.5) / res_f) * 2.0 - 1.0, -1.85, 1.85);
+    let nv = clamp(((f32(cy) + 0.5) / res_f) * 2.0 - 1.0, -1.85, 1.85);
+    let nd = face_uv_to_sphere(face, nu, nv);
     let fuv = sphere_to_face_uv(nd);
     let nf = i32(round(fuv.z));
-    let nx = clamp(i32(floor((fuv.x + 1.0) * 0.5 * res_f)), 0, res_i - 1);
-    let ny = clamp(i32(floor((fuv.y + 1.0) * 0.5 * res_f)), 0, res_i - 1);
-    return textureLoad(height_cube, vec2<i32>(nx, ny), nf, 0).r;
+    let nfx_g = clamp((fuv.x + 1.0) * 0.5 * res_f - 0.5, 0.0, res_f - 1.001);
+    let nfy_g = clamp((fuv.y + 1.0) * 0.5 * res_f - 0.5, 0.0, res_f - 1.001);
+    let xa = i32(floor(nfx_g));
+    let ya = i32(floor(nfy_g));
+    let xb = min(xa + 1, res_i - 1);
+    let yb = min(ya + 1, res_i - 1);
+    let tx = nfx_g - f32(xa);
+    let ty = nfy_g - f32(ya);
+    let s00 = textureLoad(height_cube, vec2<i32>(xa, ya), nf, 0).r;
+    let s10 = textureLoad(height_cube, vec2<i32>(xb, ya), nf, 0).r;
+    let s01 = textureLoad(height_cube, vec2<i32>(xa, yb), nf, 0).r;
+    let s11 = textureLoad(height_cube, vec2<i32>(xb, yb), nf, 0).r;
+    return mix(mix(s00, s10, tx), mix(s01, s11, tx), ty);
 }
 
 fn sample_macro_height(dir: vec3<f32>) -> f32 {
@@ -219,10 +230,10 @@ fn sample_macro_height(dir: vec3<f32>) -> f32 {
 
     var h = 0.0;
     for (var oy: i32 = 0; oy < 4; oy = oy + 1) {
-        let h0 = fetch_cube_height(face, x0 - 1, y0 + oy - 1, res_i, res_f, cu, cv);
-        let h1 = fetch_cube_height(face, x0,     y0 + oy - 1, res_i, res_f, cu, cv);
-        let h2 = fetch_cube_height(face, x0 + 1, y0 + oy - 1, res_i, res_f, cu, cv);
-        let h3 = fetch_cube_height(face, x0 + 2, y0 + oy - 1, res_i, res_f, cu, cv);
+        let h0 = fetch_cube_height(face, x0 - 1, y0 + oy - 1, res_i, res_f);
+        let h1 = fetch_cube_height(face, x0,     y0 + oy - 1, res_i, res_f);
+        let h2 = fetch_cube_height(face, x0 + 1, y0 + oy - 1, res_i, res_f);
+        let h3 = fetch_cube_height(face, x0 + 2, y0 + oy - 1, res_i, res_f);
         let row = h0 * wx.x + h1 * wx.y + h2 * wx.z + h3 * wx.w;
         var wy_v = wy.x;
         if oy == 1 { wy_v = wy.y; } else if oy == 2 { wy_v = wy.z; } else if oy == 3 { wy_v = wy.w; }
@@ -270,17 +281,112 @@ fn sample_detail_delta(dir_in: vec3<f32>) -> f32 {
     return mix(mix(s00, s10, fpx), mix(s01, s11, fpx), fpy);
 }
 
+fn hash3(ip: vec3<i32>, seed_offset: u32) -> f32 {
+    var n = bitcast<u32>(ip.x) * 374761393u
+        + bitcast<u32>(ip.y) * 668265263u
+        + bitcast<u32>(ip.z) * 2147483647u
+        + u.lake_meta.y
+        + seed_offset;
+    n = (n ^ (n >> 13u)) * 1274126177u;
+    n = n ^ (n >> 16u);
+    return f32(n & 0x00ffffffu) * (1.0 / 16777215.0) * 2.0 - 1.0;
+}
+
+fn noise3(p: vec3<f32>, seed_offset: u32) -> f32 {
+    let ip = vec3<i32>(floor(p));
+    let f = p - vec3<f32>(ip);
+    let w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+
+    let c000 = hash3(ip + vec3<i32>(0, 0, 0), seed_offset);
+    let c100 = hash3(ip + vec3<i32>(1, 0, 0), seed_offset);
+    let c010 = hash3(ip + vec3<i32>(0, 1, 0), seed_offset);
+    let c110 = hash3(ip + vec3<i32>(1, 1, 0), seed_offset);
+    let c001 = hash3(ip + vec3<i32>(0, 0, 1), seed_offset);
+    let c101 = hash3(ip + vec3<i32>(1, 0, 1), seed_offset);
+    let c011 = hash3(ip + vec3<i32>(0, 1, 1), seed_offset);
+    let c111 = hash3(ip + vec3<i32>(1, 1, 1), seed_offset);
+
+    let x00 = mix(c000, c100, w.x);
+    let x10 = mix(c010, c110, w.x);
+    let x01 = mix(c001, c101, w.x);
+    let x11 = mix(c011, c111, w.x);
+    return mix(mix(x00, x10, w.y), mix(x01, x11, w.y), w.z);
+}
+
+fn fbm_carto(p: vec3<f32>, px_km: f32) -> f32 {
+    var sum = 0.0;
+    var amp = 0.55;
+    var freq = 1.0;
+    var norm = 0.0;
+    for (var i: i32 = 0; i < 4; i = i + 1) {
+        let w = clamp(1.0 - (px_km * freq * 0.012 - 1.2) * 0.35, 0.0, 1.0);
+        if w > 0.01 {
+            sum = sum + noise3(p * freq, u32(i * 101)) * amp * w;
+            norm = norm + amp * w;
+        }
+        freq = freq * 2.35;
+        amp = amp * 0.54;
+    }
+    return sum / max(norm, 1.0);
+}
+
+fn ridged_carto(p: vec3<f32>, px_km: f32) -> f32 {
+    var sum = 0.0;
+    var amp = 0.58;
+    var freq = 1.0;
+    var weight = 1.0;
+    var norm = 0.0;
+    for (var i: i32 = 0; i < 4; i = i + 1) {
+        let w = clamp(1.0 - (px_km * freq * 0.010 - 1.2) * 0.35, 0.0, 1.0);
+        if w > 0.01 {
+            var n = 1.0 - abs(noise3(p * freq, u32(907 + i * 131)));
+            n = n * n * weight;
+            weight = clamp(n * 1.65, 0.2, 1.0);
+            sum = sum + n * amp * w;
+            norm = norm + amp * w;
+        }
+        freq = freq * 2.25;
+        amp = amp * 0.52;
+    }
+    return sum / max(norm, 1.0);
+}
+
 fn sample_elevation(dir: vec3<f32>) -> f32 {
     return sample_macro_height(dir) + sample_detail_delta(dir);
 }
 
-fn ocean_color(h: f32) -> vec3<f32> {
-    if h > -0.38 {
-        let t = clamp(1.0 + h / 0.38, 0.0, 1.0);
-        return mix(vec3<f32>(0.12, 0.38, 0.60), vec3<f32>(0.24, 0.64, 0.78), t);
+fn sample_carto_elevation(dir: vec3<f32>, px_km: f32, stress_pos: f32) -> f32 {
+    let base_h = sample_elevation(dir);
+    let detail_str = u.render_opts.y;
+    let arch = u.params.z;
+    if detail_str <= 0.01 || arch > 4.5 || base_h < -1.15 {
+        return base_h;
     }
-    let t = clamp(1.0 + h / 6.5, 0.0, 1.0);
-    return mix(vec3<f32>(0.04, 0.13, 0.30), vec3<f32>(0.12, 0.38, 0.60), t);
+    // Domain-warped fractal micro-detail at pixel scale: razor-sharp fjords, islets & alpine ridges at any zoom!
+    let warp = vec3<f32>(
+        noise3(dir * 18.0, 31u),
+        noise3(dir * 18.0, 67u),
+        noise3(dir * 18.0, 97u),
+    ) * 0.012;
+    let wp = dir + warp;
+
+    let coast_band = pow(clamp(1.0 - abs(base_h) / 0.85, 0.0, 1.0), 1.45);
+    let coast_fret = fbm_carto(wp * 44.0, px_km) * 0.34 * coast_band;
+
+    let upland_w = clamp((base_h - 0.18) / 1.35, 0.0, 1.0);
+    let ridge_v = ridged_carto(wp * 54.0, px_km);
+    let crag = (ridge_v - 0.38) * 0.52 * upland_w * (0.55 + stress_pos * 0.90);
+
+    return base_h + (coast_fret + crag) * detail_str;
+}
+
+fn ocean_color(h: f32) -> vec3<f32> {
+    if h > -0.36 {
+        let t = clamp(1.0 + h / 0.36, 0.0, 1.0);
+        return mix(vec3<f32>(0.107, 0.234, 0.275), vec3<f32>(0.223, 0.434, 0.428), t);
+    }
+    let t = clamp(1.0 + h / 6.2, 0.0, 1.0);
+    return mix(vec3<f32>(0.056, 0.125, 0.160), vec3<f32>(0.107, 0.234, 0.275), t);
 }
 
 fn land_color(h: f32, slope: f32, arch: f32) -> vec3<f32> {
@@ -290,31 +396,35 @@ fn land_color(h: f32, slope: f32, arch: f32) -> vec3<f32> {
         return vec3<f32>(0.56 + 0.34 * t, 0.40 + 0.38 * t, 0.25 + 0.30 * t);
     }
     if arch > 1.5 && arch < 2.5 {
-        // SubEarth Mars-like rust palette
+        // SubEarth Mars-like cartographic ochre palette
         let t = clamp(h / 6.0, 0.0, 1.0);
-        return vec3<f32>(0.52 + 0.28 * t, 0.28 + 0.22 * t, 0.18 + 0.16 * t);
+        return mix(vec3<f32>(0.36, 0.16, 0.09), vec3<f32>(0.68, 0.36, 0.22), t);
     }
     if arch > 3.5 && arch < 4.5 {
         // IceWorld palette
         let t = clamp(h / 5.0, 0.0, 1.0);
-        return vec3<f32>(0.68 + 0.25 * t, 0.78 + 0.18 * t, 0.88 + 0.10 * t);
+        return mix(vec3<f32>(0.44, 0.58, 0.72), vec3<f32>(0.86, 0.91, 0.96), t);
     }
 
-    var col = vec3<f32>(0.24, 0.49, 0.24);
+    // Loremapper-calibrated cartographic hypsometric palette (linear RGB for Rgba8UnormSrgb target)
+    var col = vec3<f32>(0.262, 0.356, 0.112);
     if h < 0.65 {
         let t = clamp(h / 0.65, 0.0, 1.0);
-        col = mix(vec3<f32>(0.23, 0.48, 0.23), vec3<f32>(0.38, 0.52, 0.24), t);
-    } else if h < 2.4 {
-        let t = clamp((h - 0.65) / 1.75, 0.0, 1.0);
-        col = mix(vec3<f32>(0.38, 0.52, 0.24), vec3<f32>(0.58, 0.47, 0.34), t);
+        col = mix(vec3<f32>(0.255, 0.348, 0.110), vec3<f32>(0.535, 0.455, 0.175), t);
+    } else if h < 2.3 {
+        let t = clamp((h - 0.65) / 1.65, 0.0, 1.0);
+        col = mix(vec3<f32>(0.535, 0.455, 0.175), vec3<f32>(0.485, 0.305, 0.118), t);
+    } else if h < 4.4 {
+        let t = clamp((h - 2.3) / 2.1, 0.0, 1.0);
+        col = mix(vec3<f32>(0.485, 0.305, 0.118), vec3<f32>(0.275, 0.185, 0.120), t);
     } else {
-        let t = clamp((h - 2.4) / 3.4, 0.0, 1.0);
-        col = mix(vec3<f32>(0.58, 0.47, 0.34), vec3<f32>(0.94, 0.95, 0.97), t);
+        let t = clamp((h - 4.4) / 2.0, 0.0, 1.0);
+        col = mix(vec3<f32>(0.275, 0.185, 0.120), vec3<f32>(0.840, 0.815, 0.738), t);
     }
 
-    if slope > 0.06 {
-        let rock_w = clamp((slope - 0.06) / 0.16, 0.0, 0.55);
-        col = mix(col, vec3<f32>(0.47, 0.43, 0.38), rock_w);
+    if slope > 0.055 {
+        let rock_w = clamp((slope - 0.055) / 0.15, 0.0, 0.52);
+        col = mix(col, vec3<f32>(0.240, 0.172, 0.122), rock_w);
     }
     return col;
 }
@@ -323,11 +433,14 @@ fn land_color(h: f32, slope: f32, arch: f32) -> vec3<f32> {
 fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
     let dir = normalize(in.world_pos);
     let dir_fw = length(fwidth(dir));
-    let h = sample_elevation(dir);
-    let h_fw = fwidth(h);
+    let px_km = max(dir_fw * max(u.render_opts.x, 500.0), 0.12);
 
     let fuv = sphere_to_face_uv(dir);
     let meta_sample = textureSample(meta_cube, meta_sampler, fuv.xy * 0.5 + vec2<f32>(0.5), i32(round(fuv.z)));
+    let stress_val = meta_sample.a * 2.0 - 1.0;
+
+    let h = sample_carto_elevation(dir, px_km, max(stress_val, 0.0));
+    let h_fw = fwidth(h);
 
     let l = normalize(u.light_dir.xyz);
     let v = normalize(u.cam_pos.xyz - in.world_pos);
@@ -336,39 +449,35 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
     if view_mode > 0.5 {
         var col = meta_sample.rgb;
         if view_mode > 1.5 {
-            // Stress view mode from encoded alpha ([0,1] -> [-1,1])
-            let s = meta_sample.a * 2.0 - 1.0;
-            if s > 0.12 {
-                col = mix(vec3<f32>(0.22, 0.24, 0.28), vec3<f32>(0.92, 0.28, 0.18), clamp(s, 0.0, 1.0));
-            } else if s < -0.12 {
-                col = mix(vec3<f32>(0.22, 0.24, 0.28), vec3<f32>(0.18, 0.74, 0.92), clamp(-s, 0.0, 1.0));
+            if stress_val > 0.12 {
+                col = mix(vec3<f32>(0.18, 0.20, 0.24), vec3<f32>(0.88, 0.22, 0.12), clamp(stress_val, 0.0, 1.0));
+            } else if stress_val < -0.12 {
+                col = mix(vec3<f32>(0.18, 0.20, 0.24), vec3<f32>(0.14, 0.68, 0.88), clamp(-stress_val, 0.0, 1.0));
             } else {
-                col = vec3<f32>(0.20, 0.23, 0.27);
+                col = vec3<f32>(0.16, 0.18, 0.22);
             }
         }
-        let ndotl = max(dot(dir, l), 0.0);
-        return vec4<f32>(clamp(col * (0.30 + ndotl * 0.74), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+        let rim = 0.88 + 0.12 * max(dot(dir, v), 0.0);
+        return vec4<f32>(clamp(col * rim, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }
 
     let arch = u.params.z;
     if arch > 4.5 {
         let c = land_color(h, 0.0, arch);
-        let ndotl = max(dot(dir, l), 0.0);
-        let fresnel = pow(1.0 - max(dot(dir, v), 0.0), 3.4);
-        let atmo = u.atmo_color.rgb * fresnel * 0.72;
-        return vec4<f32>(clamp(c * (0.20 + ndotl * 0.84) + atmo, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+        let rim = 0.86 + 0.14 * max(dot(dir, v), 0.0);
+        return vec4<f32>(clamp(c * rim, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }
 
-    // Pixel-adaptive tangent step for crisp per-pixel hillshade at all zoom levels
+    // Crisp per-pixel NW finite-difference relief hillshade in 2D cartographic style
     let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(dir.y) > 0.9);
     let tu = normalize(cross(dir, up_ref));
     let tv = normalize(cross(dir, tu));
-    let px_step = clamp(dir_fw * 1.15, 0.00035, 0.009);
-    let hx = sample_elevation(normalize(dir + tu * px_step)) - h;
-    let hy = sample_elevation(normalize(dir + tv * px_step)) - h;
-    let approx_step_km = max(px_step * 6371.0, 1.5);
-    let gx = hx / approx_step_km;
-    let gy = hy / approx_step_km;
+    let px_step = clamp(dir_fw * 1.10, 0.00014, 0.0065);
+    let hx = sample_carto_elevation(normalize(dir + tu * px_step), px_km, max(stress_val, 0.0)) - h;
+    let hy = sample_carto_elevation(normalize(dir + tv * px_step), px_km, max(stress_val, 0.0)) - h;
+    let step_km = max(px_step * max(u.render_opts.x, 500.0), 0.45);
+    let gx = hx / step_km;
+    let gy = hy / step_km;
     let slope_mag = sqrt(gx * gx + gy * gy);
 
     // Check contour-hugging lakes
@@ -381,49 +490,40 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
         let ang_d = length(dir - lp.xyz);
         if ang_d < lp.w && h < ll.x {
             is_lake = true;
-            lake_edge = clamp(1.0 - (ll.x - h) / 0.03, 0.0, 1.0);
+            lake_edge = 1.0 - smoothstep(0.0, max(h_fw * 1.2, 0.005), ll.x - h);
         }
     }
 
-    let aa = max(h_fw * 0.85, 0.006);
+    // 1-pixel razor-sharp anti-aliased shoreline + crisp espresso-charcoal coastal ink border
+    let aa = clamp(h_fw * 0.72, 0.0012, 0.015);
     let land_mask = smoothstep(-aa, aa, h);
-    let coast_ink = 1.0 - smoothstep(0.0, aa * 1.45, abs(h));
+    let coast_ink = 1.0 - smoothstep(0.0, aa * 1.40, abs(h));
 
     let sea_c = ocean_color(min(h, 0.0));
     var land_c = land_color(max(h, 0.0), slope_mag, arch);
-    let hill = clamp(1.0 + (-gx * 0.72 + gy * 0.68) * 6.0, 0.56, 1.38);
+    let hill = clamp(1.0 + (-gx * 0.74 + gy * 0.67) * 8.2, 0.60, 1.32);
     land_c = land_c * hill;
 
     var albedo = mix(sea_c, land_c, land_mask);
     if is_lake {
-        let lake_col = mix(vec3<f32>(0.11, 0.44, 0.74), vec3<f32>(0.06, 0.22, 0.36), lake_edge);
-        albedo = lake_col;
+        let lake_col = vec3<f32>(0.102, 0.258, 0.332);
+        let ink = vec3<f32>(0.021, 0.026, 0.023);
+        albedo = mix(lake_col, ink, lake_edge * 0.85);
     }
-    albedo = mix(albedo, vec3<f32>(0.05, 0.16, 0.24), coast_ink * 0.45);
+    albedo = mix(albedo, vec3<f32>(0.021, 0.026, 0.023), coast_ink * 0.88);
 
-    let ndotl = max(dot(dir, l), 0.0);
-    var spec = 0.0;
-    if (land_mask < 0.3 || is_lake) && ndotl > 0.0 {
-        let h_vec = normalize(l + v);
-        spec = pow(max(dot(dir, h_vec), 0.0), 58.0) * 0.32;
-    }
-
-    let fresnel = pow(1.0 - max(dot(dir, v), 0.0), 3.4);
-    let day_factor = smoothstep(-0.15, 0.35, dot(dir, l));
-    let atmo = u.atmo_color.rgb * fresnel * (0.25 + 0.75 * day_factor) * 0.75;
-
-    let lit = albedo * (0.19 + ndotl * 0.85) + vec3<f32>(spec) + atmo;
-    return vec4<f32>(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    // Flat 2D cartographic readability: NO shiny ocean glare, only subtle limb edge framing
+    let limb = pow(max(dot(dir, v), 0.0), 0.32);
+    let map_light = (0.86 + 0.14 * limb) * (0.94 + 0.06 * max(dot(dir, l), 0.0));
+    return vec4<f32>(clamp(albedo * map_light, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 
 @fragment
 fn fs_atmo(in: VsOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
     let v = normalize(u.cam_pos.xyz - in.world_pos);
-    let l = normalize(u.light_dir.xyz);
-    let rim = pow(1.0 - abs(dot(n, v)), 2.2);
-    let day = smoothstep(-0.25, 0.4, dot(n, l));
-    let alpha = clamp(rim * 0.42 * (0.3 + 0.7 * day), 0.0, 0.48);
+    let rim = pow(1.0 - abs(dot(n, v)), 3.2);
+    let alpha = clamp(rim * 0.14, 0.0, 0.16);
     return vec4<f32>(u.atmo_color.rgb, alpha);
 }
 "#;
@@ -435,6 +535,7 @@ struct Uniforms {
     cam_pos: vec4<f32>,
     atmo_color: vec4<f32>,
     params: vec4<f32>,
+    render_opts: vec4<f32>,
     lake_meta: vec4<u32>,
     lakes_pos: array<vec4<f32>, 32>,
     lakes_lvl: array<vec4<f32>, 32>,
@@ -456,7 +557,7 @@ struct RiverOut {
 @vertex
 fn vs_river(in: RiverIn) -> RiverOut {
     var out: RiverOut;
-    let p = normalize(in.pos) * 1.0003;
+    let p = normalize(in.pos) * 1.00025;
     out.clip_pos = u.mvp * vec4<f32>(p, 1.0);
     out.world_pos = p;
     out.edge_dist = in.edge_dist;
@@ -466,18 +567,17 @@ fn vs_river(in: RiverIn) -> RiverOut {
 @fragment
 fn fs_river(in: RiverOut) -> @location(0) vec4<f32> {
     let d = abs(in.edge_dist);
-    let aa = max(fwidth(in.edge_dist), 0.04);
-    let alpha = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, d);
+    let fw = max(fwidth(in.edge_dist), 0.03);
+    let alpha = 1.0 - smoothstep(1.0 - fw, 1.0 + fw, d);
     if alpha <= 0.01 {
         discard;
     }
-    let bank = smoothstep(0.68, 0.92, d);
-    let base_col = mix(vec3<f32>(0.13, 0.49, 0.80), vec3<f32>(0.05, 0.22, 0.36), bank * 0.75);
-    let n = normalize(in.world_pos);
-    let l = normalize(u.light_dir.xyz);
-    let ndotl = max(dot(n, l), 0.0);
-    let lit = base_col * (0.24 + ndotl * 0.80);
-    return vec4<f32>(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
+    let bank_start = max(0.72, 1.0 - fw * 2.1);
+    let bank = smoothstep(bank_start, 0.98, d);
+    let water_col = vec3<f32>(0.115, 0.310, 0.440);
+    let bank_ink = vec3<f32>(0.025, 0.042, 0.055);
+    let base_col = mix(water_col, bank_ink, bank * 0.85);
+    return vec4<f32>(base_col, alpha);
 }
 "#;
 
@@ -545,6 +645,7 @@ impl StreamedGlobeRenderer {
             cam_pos: [0.0, 0.0, 3.0, 0.0],
             atmo_color: [0.28, 0.62, 0.98, 1.0],
             params: [16.0, 16.0, 0.0, 0.0],
+            render_opts: [6371.0, 1.0, 0.0, 0.0],
             lake_meta: [0; 4],
             lakes_pos: [[0.0; 4]; MAX_LAKES_UNIFORM],
             lakes_lvl: [[0.0; 4]; MAX_LAKES_UNIFORM],
@@ -1203,8 +1304,8 @@ impl StreamedGlobeRenderer {
                 };
                 let side = p.cross(tang).normalize_or_zero();
                 let prog = i as f64 / segs;
-                let width_km = 1.6 + prog * (river.width_km as f64 * 0.6);
-                let half_w = (0.5 * width_km / planet_r).clamp(0.00025, 0.0045);
+                let width_km = 0.85 + prog.powf(0.85) * (river.width_km as f64 * 0.62);
+                let half_w = (0.5 * width_km / planet_r).clamp(0.00010, 0.0022);
 
                 let left = (p + side * half_w).normalize();
                 let right = (p - side * half_w).normalize();
@@ -1244,19 +1345,18 @@ impl StreamedGlobeRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn render_frame(
-        &mut self,
-        render_state: &egui_wgpu::RenderState,
+    fn build_uniforms(
+        &self,
         mvp: Mat4,
         light_dir: Vec3,
         cam_pos: Vec3,
         archetype: PlanetArchetype,
         view_mode: ViewMode,
+        radius_km: f32,
+        seed: u64,
+        detail_strength: f32,
         lakes: &[planetaria_tectonics::LakeBasin],
-    ) {
-        let device = &render_state.device;
-        let queue = &render_state.queue;
-
+    ) -> GlobeUniforms {
         let is_terrain = view_mode == ViewMode::Terrain;
         let atmo_color = match archetype {
             PlanetArchetype::SubEarth => [0.85, 0.45, 0.25, if is_terrain { 1.0 } else { 0.0 }],
@@ -1264,7 +1364,6 @@ impl StreamedGlobeRenderer {
             PlanetArchetype::GasGiant => [0.90, 0.72, 0.45, 0.0],
             _ => [0.28, 0.62, 0.98, if is_terrain { 1.0 } else { 0.0 }],
         };
-
         let arch_id = match archetype {
             PlanetArchetype::Terrestrial => 0.0,
             PlanetArchetype::SuperEarth => 1.0,
@@ -1278,7 +1377,6 @@ impl StreamedGlobeRenderer {
             ViewMode::Plates => 1.0,
             ViewMode::Stress => 2.0,
         };
-
         let mut lakes_pos = [[0.0_f32; 4]; MAX_LAKES_UNIFORM];
         let mut lakes_lvl = [[0.0_f32; 4]; MAX_LAKES_UNIFORM];
         let n_lakes = lakes.len().min(MAX_LAKES_UNIFORM);
@@ -1291,74 +1389,172 @@ impl StreamedGlobeRenderer {
             ];
             lakes_lvl[i] = [lake.water_level_km, 0.0, 0.0, 0.0];
         }
+        GlobeUniforms {
+            mvp: mvp.to_cols_array_2d(),
+            light_dir: [light_dir.x, light_dir.y, light_dir.z, 0.0],
+            cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 0.0],
+            atmo_color,
+            params: [self.height_res as f32, self.macro_res as f32, arch_id, vm_id],
+            render_opts: [radius_km.max(500.0), detail_strength, 0.0, 0.0],
+            lake_meta: [n_lakes as u32, (seed & 0xffff_ffff) as u32, 0, 0],
+            lakes_pos,
+            lakes_lvl,
+        }
+    }
 
-        queue.write_buffer(
-            &self.uniform_buffer,
-            0,
-            bytemuck::bytes_of(&GlobeUniforms {
-                mvp: mvp.to_cols_array_2d(),
-                light_dir: [light_dir.x, light_dir.y, light_dir.z, 0.0],
-                cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 0.0],
-                atmo_color,
-                params: [self.height_res as f32, self.macro_res as f32, arch_id, vm_id],
-                lake_meta: [n_lakes as u32, 0, 0, 0],
-                lakes_pos,
-                lakes_lvl,
+    fn encode_viewport_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        viewport: Option<[f32; 4]>,
+        clear: bool,
+        draw_rivers: bool,
+    ) {
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("planetaria_globe_rpass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.offscreen.color_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: if clear {
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.offscreen.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
             }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+
+        if let Some([vx, vy, vw, vh]) = viewport {
+            rpass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
+        }
+
+        // 1. Thin atmospheric limb
+        rpass.set_pipeline(&self.atmo_pipeline);
+        rpass.set_bind_group(0, &self.bind_group, &[]);
+        rpass.set_vertex_buffer(0, self.atmo_vb.slice(..));
+        rpass.set_index_buffer(self.atmo_ib.slice(..), wgpu::IndexFormat::Uint32);
+        rpass.draw_indexed(0..self.atmo_icount, 0, 0..1);
+
+        // 2. Crisp per-pixel GPU cartographic sphere
+        rpass.set_pipeline(&self.globe_pipeline);
+        rpass.set_bind_group(0, &self.bind_group, &[]);
+        rpass.set_vertex_buffer(0, self.sphere_vb.slice(..));
+        rpass.set_index_buffer(self.sphere_ib.slice(..), wgpu::IndexFormat::Uint32);
+        rpass.draw_indexed(0..self.sphere_icount, 0, 0..1);
+
+        // 3. Anti-aliased Cubic Bezier vector rivers
+        if draw_rivers && self.river_icount > 0 {
+            rpass.set_pipeline(&self.river_pipeline);
+            rpass.set_bind_group(0, &self.river_bind_group, &[]);
+            rpass.set_vertex_buffer(0, self.river_vb.slice(..));
+            rpass.set_index_buffer(self.river_ib.slice(..), wgpu::IndexFormat::Uint32);
+            rpass.draw_indexed(0..self.river_icount, 0, 0..1);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frame(
+        &mut self,
+        render_state: &egui_wgpu::RenderState,
+        mvp: Mat4,
+        light_dir: Vec3,
+        cam_pos: Vec3,
+        archetype: PlanetArchetype,
+        view_mode: ViewMode,
+        radius_km: f32,
+        seed: u64,
+        detail_strength: f32,
+        lakes: &[planetaria_tectonics::LakeBasin],
+    ) {
+        let device = &render_state.device;
+        let queue = &render_state.queue;
+        let uniforms = self.build_uniforms(
+            mvp,
+            light_dir,
+            cam_pos,
+            archetype,
+            view_mode,
+            radius_km,
+            seed,
+            detail_strength,
+            lakes,
         );
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("planetaria_globe_encoder"),
         });
-
-        {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("planetaria_globe_rpass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.offscreen.color_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.offscreen.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-
-            // 1. Atmospheric rim
-            rpass.set_pipeline(&self.atmo_pipeline);
-            rpass.set_bind_group(0, &self.bind_group, &[]);
-            rpass.set_vertex_buffer(0, self.atmo_vb.slice(..));
-            rpass.set_index_buffer(self.atmo_ib.slice(..), wgpu::IndexFormat::Uint32);
-            rpass.draw_indexed(0..self.atmo_icount, 0, 0..1);
-
-            // 2. Crisp per-pixel GPU cartographic sphere
-            rpass.set_pipeline(&self.globe_pipeline);
-            rpass.set_bind_group(0, &self.bind_group, &[]);
-            rpass.set_vertex_buffer(0, self.sphere_vb.slice(..));
-            rpass.set_index_buffer(self.sphere_ib.slice(..), wgpu::IndexFormat::Uint32);
-            rpass.draw_indexed(0..self.sphere_icount, 0, 0..1);
-
-            // 3. Anti-aliased Cubic Bezier vector rivers
-            if is_terrain && self.river_icount > 0 {
-                rpass.set_pipeline(&self.river_pipeline);
-                rpass.set_bind_group(0, &self.river_bind_group, &[]);
-                rpass.set_vertex_buffer(0, self.river_vb.slice(..));
-                rpass.set_index_buffer(self.river_ib.slice(..), wgpu::IndexFormat::Uint32);
-                rpass.draw_indexed(0..self.river_icount, 0, 0..1);
-            }
-        }
-
+        self.encode_viewport_pass(&mut encoder, None, true, view_mode == ViewMode::Terrain);
         queue.submit(Some(encoder.finish()));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_split_frame(
+        &mut self,
+        render_state: &egui_wgpu::RenderState,
+        mvp_half: Mat4,
+        light_dir: Vec3,
+        cam_pos: Vec3,
+        archetype: PlanetArchetype,
+        left_mode: ViewMode,
+        right_mode: ViewMode,
+        radius_km: f32,
+        seed: u64,
+        detail_strength: f32,
+    ) {
+        let device = &render_state.device;
+        let queue = &render_state.queue;
+        let total_w = self.offscreen.width as f32;
+        let total_h = self.offscreen.height as f32;
+        let half_w = (total_w * 0.5).floor().max(1.0);
+        let right_w = (total_w - half_w).max(1.0);
+
+        let left_u = self.build_uniforms(
+            mvp_half,
+            light_dir,
+            cam_pos,
+            archetype,
+            left_mode,
+            radius_km,
+            seed,
+            detail_strength,
+            &[],
+        );
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&left_u));
+        let mut enc_l = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("planetaria_split_left_encoder"),
+        });
+        self.encode_viewport_pass(&mut enc_l, Some([0.0, 0.0, half_w, total_h]), true, false);
+        queue.submit(Some(enc_l.finish()));
+
+        let right_u = self.build_uniforms(
+            mvp_half,
+            light_dir,
+            cam_pos,
+            archetype,
+            right_mode,
+            radius_km,
+            seed,
+            detail_strength,
+            &[],
+        );
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&right_u));
+        let mut enc_r = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("planetaria_split_right_encoder"),
+        });
+        self.encode_viewport_pass(&mut enc_r, Some([half_w, 0.0, right_w, total_h]), false, false);
+        queue.submit(Some(enc_r.finish()));
     }
 }
 

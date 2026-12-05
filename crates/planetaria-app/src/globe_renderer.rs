@@ -183,14 +183,14 @@ fn catmull_weights(t: f32) -> vec4<f32> {
     );
 }
 
-fn fetch_cube_height(face: i32, cx: i32, cy: i32, res_i: i32, res_f: f32, u: f32, v: f32) -> f32 {
+fn fetch_cube_height(face: i32, cx: i32, cy: i32, res_i: i32, res_f: f32, cu_in: f32, cv_in: f32) -> f32 {
     if cx >= 0 && cy >= 0 && cx < res_i && cy < res_i {
         return textureLoad(height_cube, vec2<i32>(cx, cy), face, 0).r;
     }
     let nu = ((f32(cx) + 0.5) / res_f) * 2.0 - 1.0;
     let nv = ((f32(cy) + 0.5) / res_f) * 2.0 - 1.0;
-    let p_c = face_uv_to_sphere(face, u, v);
-    let p_s = face_uv_to_sphere(face, clamp(u, -0.99, 0.99) + (nu - u) * 0.5, clamp(v, -0.99, 0.99) + (nv - v) * 0.5);
+    let p_c = face_uv_to_sphere(face, cu_in, cv_in);
+    let p_s = face_uv_to_sphere(face, clamp(cu_in, -0.99, 0.99) + (nu - cu_in) * 0.5, clamp(cv_in, -0.99, 0.99) + (nv - cv_in) * 0.5);
     let nd = normalize(p_c + (p_s - p_c) * 2.0);
     let fuv = sphere_to_face_uv(nd);
     let nf = i32(round(fuv.z));
@@ -327,17 +327,17 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
     let h_fw = fwidth(h);
 
     let fuv = sphere_to_face_uv(dir);
-    let meta = textureSample(meta_cube, meta_sampler, fuv.xy * 0.5 + vec2<f32>(0.5), i32(round(fuv.z)));
+    let meta_sample = textureSample(meta_cube, meta_sampler, fuv.xy * 0.5 + vec2<f32>(0.5), i32(round(fuv.z)));
 
     let l = normalize(u.light_dir.xyz);
     let v = normalize(u.cam_pos.xyz - in.world_pos);
     let view_mode = u.params.w;
 
     if view_mode > 0.5 {
-        var col = meta.rgb;
+        var col = meta_sample.rgb;
         if view_mode > 1.5 {
             // Stress view mode from encoded alpha ([0,1] -> [-1,1])
-            let s = meta.a * 2.0 - 1.0;
+            let s = meta_sample.a * 2.0 - 1.0;
             if s > 0.12 {
                 col = mix(vec3<f32>(0.22, 0.24, 0.28), vec3<f32>(0.92, 0.28, 0.18), clamp(s, 0.0, 1.0));
             } else if s < -0.12 {
@@ -500,7 +500,6 @@ pub struct StreamedGlobeRenderer {
     bind_group_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
     river_bind_group: wgpu::BindGroup,
-    atmo_bg: wgpu::BindGroup,
 
     sphere_vb: wgpu::Buffer,
     sphere_ib: wgpu::Buffer,
@@ -650,16 +649,6 @@ impl StreamedGlobeRenderer {
         let detail_atlas_tex = create_detail_atlas_tex(device);
 
         let bind_group = build_globe_bg(
-            device,
-            &bind_group_layout,
-            &uniform_buffer,
-            &height_tex,
-            &meta_tex,
-            &meta_sampler,
-            &detail_lut_tex,
-            &detail_atlas_tex,
-        );
-        let atmo_bg = build_globe_bg(
             device,
             &bind_group_layout,
             &uniform_buffer,
@@ -868,7 +857,6 @@ impl StreamedGlobeRenderer {
             bind_group_layout,
             bind_group,
             river_bind_group,
-            atmo_bg,
             sphere_vb,
             sphere_ib,
             sphere_icount: sphere_indices.len() as u32,
@@ -1348,7 +1336,7 @@ impl StreamedGlobeRenderer {
 
             // 1. Atmospheric rim
             rpass.set_pipeline(&self.atmo_pipeline);
-            rpass.set_bind_group(0, &self.atmo_bg, &[]);
+            rpass.set_bind_group(0, &self.bind_group, &[]);
             rpass.set_vertex_buffer(0, self.atmo_vb.slice(..));
             rpass.set_index_buffer(self.atmo_ib.slice(..), wgpu::IndexFormat::Uint32);
             rpass.draw_indexed(0..self.atmo_icount, 0, 0..1);
@@ -1604,5 +1592,28 @@ pub fn ray_sphere_intersect(origin: DVec3, dir: DVec3) -> Option<DVec3> {
         Some((origin + dir * t).normalize())
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wgsl_shaders_parse_and_validate() {
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        );
+        for (name, src) in [
+            ("planetaria_globe_wgsl", GLOBE_SHADER),
+            ("planetaria_river_wgsl", RIVER_SHADER),
+        ] {
+            let module = naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{name} WGSL parse failed:\n{}", e.emit_to_string(src)));
+            validator
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{name} WGSL validation failed: {e:?}"));
+        }
     }
 }

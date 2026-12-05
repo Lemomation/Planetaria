@@ -16,3 +16,6 @@ planetaria-tectonics = { path = "../planetaria-tectonics" }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
+
+[dev-dependencies]
+naga = { version = "22", features = ["wgsl-in"] }

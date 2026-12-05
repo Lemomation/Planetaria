@@ -112,7 +112,7 @@ pub fn list_worlds() -> Vec<WorldSummary> {
             }
         }
     }
-    list.sort_by(|a, b| b.modified_unix_secs.cmp(&a.modified_unix_secs));
+    list.sort_by_key(|a| std::cmp::Reverse(a.modified_unix_secs));
     list
 }
 

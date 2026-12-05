@@ -7,12 +7,12 @@ use planetaria_core::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, HashMap};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 pub const LOCAL_SECTOR_LOD: u8 = 9;
 pub const SECTOR_LAT_BANDS: u32 = 36;
-pub const LOCAL_SECTOR_RES: usize = 96;
+pub const LOCAL_SECTOR_RES: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct OrdCell {
@@ -108,10 +108,29 @@ pub struct TectonicCell {
     pub water_flow: f32,
 }
 
-/// High-resolution localized detail patch (`64x64`) on a `LOD 3` sector tile.
+/// High-resolution localized detail patch on a quasi-square Lat/Lon sector tile.
+/// Stores additive height deltas (`is_delta = true`) feathered strictly to 0.0 on boundaries
+/// so sculpting across tile borders never introduces seams.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalSector {
     pub elevations_km: Vec<f32>,
+    #[serde(default)]
+    pub is_delta: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RiverPath {
+    pub points: Vec<DVec3>,
+    pub center: DVec3,
+    pub cos_bound: f64,
+    pub width_km: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LakeBasin {
+    pub center: DVec3,
+    pub radius_rad: f64,
+    pub water_level_km: f32,
 }
 
 /// Snapshot used by Undo / Redo in the physical terrain editor.
@@ -120,6 +139,8 @@ pub struct WorldSnapshot {
     pub cells: Vec<TectonicCell>,
     pub sea_level_offset_km: f32,
     pub local_sectors: HashMap<TileId, LocalSector>,
+    pub rivers: Vec<RiverPath>,
+    pub lakes: Vec<LakeBasin>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,6 +154,10 @@ pub struct TectonicWorld {
     pub sea_level_offset_km: f32,
     #[serde(default)]
     pub local_sectors: HashMap<TileId, LocalSector>,
+    #[serde(default)]
+    pub rivers: Vec<RiverPath>,
+    #[serde(default)]
+    pub lakes: Vec<LakeBasin>,
 }
 
 impl TectonicWorld {
@@ -477,6 +502,8 @@ impl TectonicWorld {
             cells,
             sea_level_offset_km: sea_level,
             local_sectors: HashMap::new(),
+            rivers: Vec::new(),
+            lakes: Vec::new(),
         };
 
         // Add subtle topographically-bounded mountain rivers & lakes on wet worlds.
@@ -817,6 +844,8 @@ impl TectonicWorld {
             cells,
             sea_level_offset_km: 0.0,
             local_sectors: HashMap::new(),
+            rivers: Vec::new(),
+            lakes: Vec::new(),
         }
     }
 
@@ -911,18 +940,18 @@ impl TectonicWorld {
     }
 
     #[inline]
-    fn bspline_weights(t: f32) -> [f32; 4] {
+    fn catmull_weights(t: f32) -> [f32; 4] {
         let t2 = t * t;
         let t3 = t2 * t;
         [
-            (1.0 - 3.0 * t + 3.0 * t2 - t3) / 6.0,
-            (4.0 - 6.0 * t2 + 3.0 * t3) / 6.0,
-            (1.0 + 3.0 * t + 3.0 * t2 - 3.0 * t3) / 6.0,
-            t3 / 6.0,
+            -0.5 * t + t2 - 0.5 * t3,
+            1.0 - 2.5 * t2 + 1.5 * t3,
+            0.5 * t + 2.0 * t2 - 1.5 * t3,
+            -0.5 * t2 + 0.5 * t3,
         ]
     }
 
-    /// C2 Uniform Cubic B-Spline interpolation across macro simulation cells (Loremapper style: zero staircasing).
+    /// Interpolating Catmull-Rom 4x4 bicubic surface across macro cells (preserves crisp crests & coasts).
     pub fn sample_macro_bspline(&self, dir: DVec3) -> (f32, f32, f32) {
         let (face, u, v) = sphere_to_face_uv(dir);
         let res = self.resolution as f64;
@@ -948,8 +977,8 @@ impl TectonicWorld {
             }
         };
 
-        let wx = Self::bspline_weights(fx);
-        let wy = Self::bspline_weights(fy);
+        let wx = Self::catmull_weights(fx);
+        let wy = Self::catmull_weights(fy);
 
         let mut elev = 0.0f32;
         for (oy, &wy_val) in (-1isize..=2).zip(wy.iter()) {
@@ -974,7 +1003,7 @@ impl TectonicWorld {
         (elev, stress, water_flow)
     }
 
-    /// Smooth C2 B-spline macro ground layered ONLY with user-clicked localized fine sectors.
+    /// Catmull-Rom macro ground layered with zero-seam additive delta detail on clicked sectors.
     pub fn sample_bicubic_or_smooth(&self, dir: DVec3) -> (f32, f32, f32) {
         let (mut elev, stress, water_flow) = self.sample_macro_bspline(dir);
 
@@ -985,39 +1014,46 @@ impl TectonicWorld {
                 let (lat_deg, lon_deg) = dir_to_lat_lon(dir);
                 let lu = ((lon_deg.to_radians() - lon0) / (lon1 - lon0)).clamp(0.0, 1.0);
                 let lv = ((lat_deg.to_radians() - lat0) / (lat1 - lat0)).clamp(0.0, 1.0);
-                let px = lu * (LOCAL_SECTOR_RES - 1) as f64;
-                let py = lv * (LOCAL_SECTOR_RES - 1) as f64;
-                let ix0 = (px.floor() as usize).min(LOCAL_SECTOR_RES - 1);
-                let iy0 = (py.floor() as usize).min(LOCAL_SECTOR_RES - 1);
-                let ix1 = (ix0 + 1).min(LOCAL_SECTOR_RES - 1);
-                let iy1 = (iy0 + 1).min(LOCAL_SECTOR_RES - 1);
+                let side = ((sector.elevations_km.len() as f64).sqrt().round() as usize)
+                    .clamp(2, LOCAL_SECTOR_RES);
+                let px = lu * (side - 1) as f64;
+                let py = lv * (side - 1) as f64;
+                let ix0 = (px.floor() as usize).min(side - 1);
+                let iy0 = (py.floor() as usize).min(side - 1);
+                let ix1 = (ix0 + 1).min(side - 1);
+                let iy1 = (iy0 + 1).min(side - 1);
                 let fpx = (px - ix0 as f64) as f32;
                 let fpy = (py - iy0 as f64) as f32;
-                let s00 = sector.elevations_km[iy0 * LOCAL_SECTOR_RES + ix0];
-                let s10 = sector.elevations_km[iy0 * LOCAL_SECTOR_RES + ix1];
-                let s01 = sector.elevations_km[iy1 * LOCAL_SECTOR_RES + ix0];
-                let s11 = sector.elevations_km[iy1 * LOCAL_SECTOR_RES + ix1];
-                let local_e = (s00 + (s10 - s00) * fpx) * (1.0 - fpy)
+                let s00 = sector.elevations_km[iy0 * side + ix0];
+                let s10 = sector.elevations_km[iy0 * side + ix1];
+                let s01 = sector.elevations_km[iy1 * side + ix0];
+                let s11 = sector.elevations_km[iy1 * side + ix1];
+                let val = (s00 + (s10 - s00) * fpx) * (1.0 - fpy)
                     + (s01 + (s11 - s01) * fpx) * fpy;
-                let edge = lu.min(1.0 - lu).min(lv).min(1.0 - lv);
-                let blend = Self::quintic((edge / 0.08) as f32);
-                elev = elev * (1.0 - blend) + local_e * blend;
+                if sector.is_delta {
+                    elev += val;
+                } else {
+                    let edge = lu.min(1.0 - lu).min(lv).min(1.0 - lv);
+                    let blend = Self::quintic((edge / 0.14) as f32);
+                    elev = elev * (1.0 - blend) + val * blend;
+                }
             }
         }
 
         (elev, stress, water_flow)
     }
 
-    /// Synthesizes localized high-res coastal & ridge detail strictly on the clicked sector tile.
+    /// Synthesizes localized high-res coastal & ridge delta detail strictly on the clicked sector tile.
+    /// Deltas smoothly taper to 0.0 along sector borders so subsequent sculpting never creates seams.
     pub fn refine_sector_at(&mut self, dir: DVec3) -> TileId {
         let sid = Self::dir_to_sector_id(dir);
-        if self.local_sectors.contains_key(&sid) {
+        if self.local_sectors.get(&sid).is_some_and(|s| s.is_delta) {
             return sid;
         }
         let (lat0, lat1, lon0, lon1) = sector_lat_lon_bounds(sid);
         let seed = self.config.seed;
         let is_fluid = self.config.archetype == PlanetArchetype::GasGiant;
-        let mut elevations_km = Vec::with_capacity(LOCAL_SECTOR_RES * LOCAL_SECTOR_RES);
+        let mut deltas = Vec::with_capacity(LOCAL_SECTOR_RES * LOCAL_SECTOR_RES);
 
         for py in 0..LOCAL_SECTOR_RES {
             let lv = py as f64 / (LOCAL_SECTOR_RES - 1) as f64;
@@ -1029,32 +1065,37 @@ impl TectonicWorld {
                 let (base_e, stress, _) = self.sample_macro_bspline(pdir);
 
                 if is_fluid {
-                    elevations_km.push(base_e);
+                    deltas.push(0.0);
                     continue;
                 }
 
-                // Coastal fretting + inland valley/ridge erosion localized to the clicked tile
+                // Wide C1 quintic border taper guarantees 0 value + 0 slope along tile seams
                 let rim = lu.min(1.0 - lu).min(lv).min(1.0 - lv);
-                let edge_taper = Self::quintic((rim / 0.08) as f32) as f64;
+                let edge_taper = Self::quintic((rim / 0.14) as f32) as f64;
 
-                let coast_band = (1.0 - (base_e.abs() / 0.95).clamp(0.0, 1.0)).powi(2) as f64;
-                let shore_fret = fbm_3d_gain(pdir * 38.0, seed + 1709, 5, 0.62) * 0.34 * coast_band;
+                let coast_band = (1.0 - (base_e.abs() / 0.90).clamp(0.0, 1.0)).powi(2) as f64;
+                let shore_fret = fbm_3d_gain(pdir * 42.0, seed + 1709, 5, 0.62) * 0.42 * coast_band;
 
-                let land_relief = (base_e.max(0.0) / 1.1).clamp(0.0, 1.0) as f64;
-                let tectonic_boost = 0.55 + (stress.max(0.0) * 0.9) as f64;
-                let fine_ridge = (ridged_fbm_3d(pdir * 52.0, seed + 2311, 4) - 0.35)
-                    * 0.52
+                let land_relief = (base_e.max(0.0) / 0.95).clamp(0.0, 1.0) as f64;
+                let tectonic_boost = 0.65 + (stress.max(0.0) * 0.95) as f64;
+                let fine_ridge = (ridged_fbm_3d(pdir * 58.0, seed + 2311, 4) - 0.35)
+                    * 0.58
                     * land_relief
                     * tectonic_boost;
-                let gully = fbm_3d_gain(pdir * 115.0, seed + 2903, 3, 0.58)
-                    * 0.16
+                let gully = fbm_3d_gain(pdir * 128.0, seed + 2903, 3, 0.58)
+                    * 0.19
                     * (land_relief + coast_band * 0.35);
 
-                let e = base_e + ((shore_fret + fine_ridge + gully) * edge_taper) as f32;
-                elevations_km.push(e);
+                deltas.push(((shore_fret + fine_ridge + gully) * edge_taper) as f32);
             }
         }
-        self.local_sectors.insert(sid, LocalSector { elevations_km });
+        self.local_sectors.insert(
+            sid,
+            LocalSector {
+                elevations_km: deltas,
+                is_delta: true,
+            },
+        );
         sid
     }
 
@@ -1063,6 +1104,8 @@ impl TectonicWorld {
             cells: self.cells.clone(),
             sea_level_offset_km: self.sea_level_offset_km,
             local_sectors: self.local_sectors.clone(),
+            rivers: self.rivers.clone(),
+            lakes: self.lakes.clone(),
         }
     }
 
@@ -1071,6 +1114,8 @@ impl TectonicWorld {
             self.cells = snap.cells;
             self.sea_level_offset_km = snap.sea_level_offset_km;
             self.local_sectors = snap.local_sectors;
+            self.rivers = snap.rivers;
+            self.lakes = snap.lakes;
         }
     }
 
@@ -1112,7 +1157,7 @@ impl TectonicWorld {
                 }
             }
         }
-        self.apply_brush_to_local_sectors(center_dir, radius_rad, |_, cur, w| cur + delta_km * w);
+        self.attenuate_delta_sectors(center_dir, radius_rad, 0.0);
     }
 
     /// Raises submerged seafloor smoothly up to a flat coastal plain just above sea level (+0.25 km).
@@ -1145,13 +1190,6 @@ impl TectonicWorld {
                 }
             }
         }
-        self.apply_brush_to_local_sectors(center_dir, radius_rad, |_, cur, w| {
-            if cur < target_plain {
-                cur + (target_plain - cur) * w
-            } else {
-                cur
-            }
-        });
     }
 
     /// Directional Mountain Range tool: responsive orogenic ridges & spurs aligned with stroke direction.
@@ -1189,7 +1227,6 @@ impl TectonicWorld {
                         let dist = dot.clamp(-1.0, 1.0).acos();
                         let t = 1.0 - (dist / radius_rad) as f32;
                         let w = Self::quintic(t);
-                        // Boost ridge along the center spine perpendicular to stroke
                         let offset = dir - center_dir;
                         let cross_dist = (offset - stroke_tangent * offset.dot(stroke_tangent)).length();
                         let spine_focus = (1.0 - (cross_dist / radius_rad).clamp(0.0, 1.0) as f32).powf(0.75);
@@ -1202,10 +1239,6 @@ impl TectonicWorld {
                 }
             }
         }
-        self.apply_brush_to_local_sectors(center_dir, radius_rad, |dir, cur, w| {
-            let ridge = ridged_fbm_3d(dir * 22.0, seed, 4) as f32;
-            cur + strength_km * 2.4 * w * (0.45 + ridge * 1.15)
-        });
     }
 
     /// Smooth tool: cross-face Laplacian smoothing inside the brush radius.
@@ -1249,6 +1282,7 @@ impl TectonicWorld {
                 }
             }
         }
+        self.attenuate_delta_sectors(center_dir, radius_rad, s * 0.65);
     }
 
     /// Flatten tool: flat-top inner core (no leftover raised bumps inside brush) with smooth outer feather.
@@ -1274,7 +1308,6 @@ impl TectonicWorld {
                     if dot >= cos_limit {
                         let dist = dot.clamp(-1.0, 1.0).acos();
                         let ratio = (dist / radius_rad) as f32;
-                        // Inner 65% flattens completely; outer 35% feathers smoothly
                         let w = if ratio <= 0.65 {
                             1.0
                         } else {
@@ -1287,141 +1320,149 @@ impl TectonicWorld {
                 }
             }
         }
-        self.apply_brush_to_local_sectors(center_dir, radius_rad, |_, cur, w| {
-            cur + (target_elev_km - cur) * s * w
-        });
+        self.attenuate_delta_sectors(center_dir, radius_rad, s * 0.9);
     }
 
-    fn apply_brush_to_local_sectors<F>(&mut self, center_dir: DVec3, radius_rad: f64, mut op: F)
-    where
-        F: FnMut(DVec3, f32, f32) -> f32,
-    {
-        if self.local_sectors.is_empty() {
+    fn attenuate_delta_sectors(&mut self, center_dir: DVec3, radius_rad: f64, damp: f32) {
+        if self.local_sectors.is_empty() || damp <= 0.001 {
             return;
         }
         let cos_limit = radius_rad.cos();
         let sector_margin = (PI / SECTOR_LAT_BANDS as f64) * 1.6;
         for (&sid, sector) in &mut self.local_sectors {
-            if sid.lod != LOCAL_SECTOR_LOD {
+            if sid.lod != LOCAL_SECTOR_LOD || !sector.is_delta {
                 continue;
             }
+            let side = ((sector.elevations_km.len() as f64).sqrt().round() as usize)
+                .clamp(2, LOCAL_SECTOR_RES);
             let (lat0, lat1, lon0, lon1) = sector_lat_lon_bounds(sid);
             let s_center = lat_lon_to_sphere(0.5 * (lat0 + lat1), 0.5 * (lon0 + lon1));
             if s_center.dot(center_dir) < (radius_rad + sector_margin).cos() {
                 continue;
             }
-            for py in 0..LOCAL_SECTOR_RES {
-                let lat = lat0 + (py as f64 / (LOCAL_SECTOR_RES - 1) as f64) * (lat1 - lat0);
-                for px in 0..LOCAL_SECTOR_RES {
-                    let lon = lon0 + (px as f64 / (LOCAL_SECTOR_RES - 1) as f64) * (lon1 - lon0);
+            for py in 0..side {
+                let lat = lat0 + (py as f64 / (side - 1) as f64) * (lat1 - lat0);
+                for px in 0..side {
+                    let lon = lon0 + (px as f64 / (side - 1) as f64) * (lon1 - lon0);
                     let dir = lat_lon_to_sphere(lat, lon);
                     let dot = dir.dot(center_dir);
                     if dot >= cos_limit {
                         let dist = dot.clamp(-1.0, 1.0).acos();
                         let t = 1.0 - (dist / radius_rad) as f32;
-                        let w = Self::quintic(t);
-                        let idx = py * LOCAL_SECTOR_RES + px;
-                        sector.elevations_km[idx] = op(dir, sector.elevations_km[idx], w);
+                        let w = Self::quintic(t) * damp.clamp(0.0, 1.0);
+                        let idx = py * side + px;
+                        sector.elevations_km[idx] *= 1.0 - w;
                     }
                 }
             }
         }
     }
 
-    /// River tool: traces steepest descent from `start_dir` until reaching ocean or filling a topographic lake.
+    /// River tool: traces a continuous fine-stepped path along the smooth terrain gradient down to
+    /// the sea or into a terrain-hugging LakeBasin (eliminates blurry low-res cell spray-paint).
     pub fn carve_river_from_source(&mut self, start_dir: DVec3) {
         let mut cur_dir = start_dir.normalize();
-        let step_rad = (2.0 / self.resolution as f64) * 0.9;
-        let mut visited = Vec::new();
+        let (start_e, _, _) = self.sample_bicubic_or_smooth(cur_dir);
+        if start_e <= 0.0 {
+            return;
+        }
 
-        for step in 0..160 {
-            let cur_idx = Self::dir_to_cell_index(cur_dir, self.resolution);
-            if visited.contains(&cur_idx) {
-                self.fill_topographic_lake(cur_idx);
-                break;
-            }
-            visited.push(cur_idx);
+        let start_idx = Self::dir_to_cell_index(cur_dir, self.resolution);
+        self.cells[start_idx].water_flow = 0.7;
 
-            let flow = (0.45 + (step as f32 / 60.0)).min(1.0);
-            self.cells[cur_idx].water_flow = self.cells[cur_idx].water_flow.max(flow);
-            self.cells[cur_idx].elevation_km -= 0.08 * flow;
+        let step_rad = (0.42 / self.resolution as f64).clamp(0.0022, 0.008);
+        let mut raw_points = vec![cur_dir];
+        let mut cur_vel = DVec3::ZERO;
+        let mut cur_elev = start_e;
 
-            if self.cells[cur_idx].elevation_km <= 0.0 {
-                break;
-            }
-
-            let ref_up = if cur_dir.y.abs() < 0.9 {
-                DVec3::Y
-            } else {
-                DVec3::X
-            };
-            let tangent_u = cur_dir.cross(ref_up).normalize();
-            let tangent_v = cur_dir.cross(tangent_u).normalize();
+        for _ in 0..220 {
+            let ref_up = if cur_dir.y.abs() < 0.9 { DVec3::Y } else { DVec3::X };
+            let tu = cur_dir.cross(ref_up).normalize();
+            let tv = cur_dir.cross(tu).normalize();
 
             let mut best_dir = None;
-            let mut lowest_elev = self.cells[cur_idx].elevation_km;
+            let mut best_score = cur_elev - 0.0005;
+            let mut best_elev = cur_elev;
 
-            for k in 0..8 {
-                let angle = (k as f64) * (PI * 0.25);
-                let cand_dir =
-                    (cur_dir + (tangent_u * angle.cos() + tangent_v * angle.sin()) * step_rad)
-                        .normalize();
-                let cand_idx = Self::dir_to_cell_index(cand_dir, self.resolution);
-                if visited.contains(&cand_idx) {
+            for k in 0..16 {
+                let ang = (k as f64 / 16.0) * TAU;
+                let tang = (tu * ang.cos() + tv * ang.sin()).normalize();
+                let cand = (cur_dir + tang * step_rad).normalize();
+                if raw_points
+                    .iter()
+                    .rev()
+                    .take(8)
+                    .any(|&p| p.dot(cand) > (step_rad * 0.75).cos())
+                {
                     continue;
                 }
-                let e = self.cells[cand_idx].elevation_km;
-                if e < lowest_elev {
-                    lowest_elev = e;
-                    best_dir = Some(cand_dir);
+                let (e, _, _) = self.sample_bicubic_or_smooth(cand);
+                let align_bonus = cur_vel.dot(tang).max(0.0) as f32 * 0.015;
+                let score = e - align_bonus;
+                if score < best_score {
+                    best_score = score;
+                    best_elev = e;
+                    best_dir = Some((cand, tang));
                 }
             }
 
             match best_dir {
-                Some(next) => cur_dir = next,
+                Some((next_dir, move_tang)) => {
+                    cur_vel = (cur_vel * 0.45 + move_tang * 0.55).normalize_or_zero();
+                    cur_dir = next_dir;
+                    cur_elev = best_elev;
+                    raw_points.push(cur_dir);
+                    let idx = Self::dir_to_cell_index(cur_dir, self.resolution);
+                    self.cells[idx].water_flow = self.cells[idx].water_flow.max(0.65);
+                    if cur_elev <= -0.01 {
+                        break;
+                    }
+                }
                 None => {
-                    self.fill_topographic_lake(cur_idx);
+                    // Terminated in a closed depression: form a contour-hugging upland lake
+                    let rad = (1.6 / self.resolution as f64).clamp(0.014, 0.036);
+                    self.lakes.push(LakeBasin {
+                        center: cur_dir,
+                        radius_rad: rad,
+                        water_level_km: cur_elev + 0.12,
+                    });
                     break;
                 }
             }
         }
-    }
 
-    /// Topographically-bounded lake fill: floods only connected low depression cells up to rim + 0.18 km
-    /// (capped at 8 cells), avoiding unnatural circular inland-sea blobs.
-    fn fill_topographic_lake(&mut self, seed_idx: usize) {
-        let base_elev = self.cells[seed_idx].elevation_km;
-        let rim_limit = base_elev + 0.18;
-        let res = self.resolution;
-        let face_stride = res * res;
-
-        let mut queue = VecDeque::new();
-        let mut filled = Vec::new();
-        queue.push_back(seed_idx);
-
-        while let Some(idx) = queue.pop_front() {
-            if filled.len() >= 8 || filled.contains(&idx) {
-                continue;
+        if raw_points.len() >= 2 {
+            // Chaikin smoothing pass for natural river bends
+            let mut smooth = Vec::with_capacity(raw_points.len() * 2);
+            smooth.push(raw_points[0]);
+            for w in raw_points.windows(2) {
+                smooth.push((w[0] * 0.75 + w[1] * 0.25).normalize());
+                smooth.push((w[0] * 0.25 + w[1] * 0.75).normalize());
             }
-            if self.cells[idx].elevation_km > rim_limit || self.cells[idx].elevation_km <= 0.0 {
-                continue;
+            if let Some(&last) = raw_points.last() {
+                smooth.push(last);
             }
-            filled.push(idx);
-            self.cells[idx].water_flow = 0.85;
-            self.cells[idx].elevation_km -= 0.15;
 
-            let f_idx = idx / face_stride;
-            let rem = idx % face_stride;
-            let y = rem / res;
-            let x = rem % res;
-            for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
-                let nx = x as isize + dx;
-                let ny = y as isize + dy;
-                if nx >= 0 && ny >= 0 && (nx as usize) < res && (ny as usize) < res {
-                    let n_idx = f_idx * face_stride + (ny as usize) * res + (nx as usize);
-                    queue.push_back(n_idx);
-                }
-            }
+            let sum: DVec3 = smooth.iter().copied().sum();
+            let center = sum.normalize_or_zero();
+            let min_dot = smooth
+                .iter()
+                .map(|p| p.dot(center))
+                .fold(1.0_f64, f64::min);
+            self.rivers.push(RiverPath {
+                points: smooth,
+                center,
+                cos_bound: min_dot,
+                width_km: 14.0,
+            });
+        } else {
+            // Clicked in an existing pocket: form a small natural lake right at the click point
+            let rad = (1.5 / self.resolution as f64).clamp(0.012, 0.030);
+            self.lakes.push(LakeBasin {
+                center: start_dir.normalize(),
+                radius_rad: rad,
+                water_level_km: start_e + 0.14,
+            });
         }
     }
 }

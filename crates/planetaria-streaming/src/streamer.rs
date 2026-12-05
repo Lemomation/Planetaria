@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
-pub const TILE_TEX_SIZE: usize = 96;
+pub const TILE_TEX_SIZE: usize = 128;
 pub const TILE_MESH_GRID: usize = 17;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,7 +301,7 @@ impl TileStreamer {
 
         let dist = (cam_pos - center).length().max(0.01);
         let chord = 1.45 / ((1u32 << id.lod) as f64);
-        let should_split = id.lod < self.max_lod && ((chord * fov_scale) / dist) > 0.38;
+        let should_split = id.lod < self.max_lod && ((chord * fov_scale) / dist) > 0.23;
 
         if should_split {
             let next_lod = id.lod + 1;
@@ -328,8 +328,8 @@ impl TileStreamer {
     }
 }
 
-/// Synthesizes a clean cartographic tile texture & elevation grid directly from the world's
-/// C2 B-spline surface plus ONLY user-clicked fine-detail sectors, with directional hillshading.
+/// Synthesizes a razor-sharp cartographic tile texture & elevation grid from Catmull-Rom surface
+/// interpolation, additive clicked sectors, vector river channels, lakes, antialiased coastlines, and hillshade.
 pub fn synthesize_tile(
     world: &TectonicWorld,
     id: TileId,
@@ -340,6 +340,54 @@ pub fn synthesize_tile(
     let n_tex = TILE_TEX_SIZE;
     let is_fluid = world.config.archetype == PlanetArchetype::GasGiant;
 
+    let tile_center = face_uv_to_sphere(id.face, 0.5 * (u0 + u1), 0.5 * (v0 + v1));
+    let tile_corner = face_uv_to_sphere(id.face, u0, v0);
+    let tile_rad = tile_center.dot(tile_corner).clamp(-1.0, 1.0).acos();
+    let texel_rad = (tile_rad * 1.42) / n_tex as f64;
+    let planet_r = world.config.radius_km.max(500.0);
+    let texel_km = (texel_rad * planet_r).max(0.25) as f32;
+
+    // Pre-filter vector rivers & lakes overlapping this tile using bounding cones
+    let active_rivers: Vec<usize> = if mode == TileColorMode::Terrain && !is_fluid {
+        world
+            .rivers
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                let r_ang = r.cos_bound.clamp(-1.0, 1.0).acos();
+                let limit = tile_rad + r_ang + 0.04;
+                limit >= std::f64::consts::PI || tile_center.dot(r.center) >= limit.cos()
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let active_lakes: Vec<usize> = if mode == TileColorMode::Terrain && !is_fluid {
+        world
+            .lakes
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| {
+                let limit = tile_rad + l.radius_rad + 0.03;
+                limit >= std::f64::consts::PI || tile_center.dot(l.center) >= limit.cos()
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    struct TexSample {
+        elev_km: f32,
+        stress: f32,
+        plate_id: u16,
+        crust_type: CrustType,
+        boundary: BoundaryKind,
+        dir: DVec3,
+    }
+
     let mut samples = Vec::with_capacity(n_tex * n_tex);
     for py in 0..n_tex {
         let tv = (py as f64 + 0.5) / n_tex as f64;
@@ -348,15 +396,18 @@ pub fn synthesize_tile(
             let tu = (px as f64 + 0.5) / n_tex as f64;
             let u = u0 + (u1 - u0) * tu;
             let dir = face_uv_to_sphere(id.face, u, v);
-            let (elev_km, stress, water_flow) = world.sample_bicubic_or_smooth(dir);
+            let (elev_km, stress, _) = world.sample_bicubic_or_smooth(dir);
             let cell = world.sample(dir);
-            samples.push((elev_km, stress, water_flow, cell.plate_id, cell.crust_type, cell.boundary));
+            samples.push(TexSample {
+                elev_km,
+                stress,
+                plate_id: cell.plate_id,
+                crust_type: cell.crust_type,
+                boundary: cell.boundary,
+                dir,
+            });
         }
     }
-
-    // Approximate km per texel for scale-consistent hillshade across LODs
-    let approx_tile_km = (world.config.radius_km * 1.57) / ((1u32 << id.lod) as f64);
-    let texel_km = (approx_tile_km / n_tex as f64).max(0.5) as f32;
 
     let mut rgba = Vec::with_capacity(n_tex * n_tex * 4);
     for py in 0..n_tex {
@@ -365,49 +416,136 @@ pub fn synthesize_tile(
         for px in 0..n_tex {
             let xm = px.saturating_sub(1);
             let xp = (px + 1).min(n_tex - 1);
-            let idx = py * n_tex + px;
-            let (elev_km, stress, water_flow, plate_id, crust_type, boundary) = samples[idx];
+            let s = &samples[py * n_tex + px];
 
-            let h_l = samples[py * n_tex + xm].0;
-            let h_r = samples[py * n_tex + xp].0;
-            let h_d = samples[ym * n_tex + px].0;
-            let h_u = samples[yp * n_tex + px].0;
-
-            let is_shoreline = !is_fluid
-                && ((elev_km >= 0.0 && (h_l < 0.0 || h_r < 0.0 || h_d < 0.0 || h_u < 0.0))
-                    || (elev_km < 0.0 && (h_l >= 0.0 || h_r >= 0.0 || h_d >= 0.0 || h_u >= 0.0)));
+            let h_l = samples[py * n_tex + xm].elev_km;
+            let h_r = samples[py * n_tex + xp].elev_km;
+            let h_d = samples[ym * n_tex + px].elev_km;
+            let h_u = samples[yp * n_tex + px].elev_km;
+            let gx = (h_r - h_l) / (2.0 * texel_km);
+            let gy = (h_u - h_d) / (2.0 * texel_km);
+            let slope_mag = (gx * gx + gy * gy).sqrt();
+            let grad_texel = ((h_r - h_l).powi(2) + (h_u - h_d).powi(2)).sqrt() * 0.5;
 
             let mut rgb = match mode {
                 TileColorMode::Terrain => {
                     let mut c = tile_terrain_color(
                         world.config.archetype,
-                        crust_type,
-                        elev_km,
-                        water_flow,
+                        s.crust_type,
+                        s.elev_km,
+                        slope_mag,
                     );
-                    if !is_fluid && elev_km > 0.0 {
-                        let gx = (h_r - h_l) / (2.0 * texel_km);
-                        let gy = (h_u - h_d) / (2.0 * texel_km);
-                        let light = (1.0 + (-gx * 0.7 + gy * 0.7) * 5.2).clamp(0.62, 1.32);
-                        c = [c[0] * light, c[1] * light, c[2] * light];
+
+                    if !is_fluid && s.elev_km > 0.0 {
+                        // Crisp analytical directional hillshade (NW key + subtle fill)
+                        let hill = (1.0 + (-gx * 0.72 + gy * 0.68) * 6.2).clamp(0.58, 1.36);
+                        c = [c[0] * hill, c[1] * hill, c[2] * hill];
                     }
-                    if is_shoreline {
-                        c = [c[0] * 0.72 + 0.06, c[1] * 0.78 + 0.08, c[2] * 0.82 + 0.08];
+
+                    // Contour-hugging upland LakeBasins
+                    let mut in_water_body = s.elev_km < 0.0;
+                    for &li in &active_lakes {
+                        let lake = &world.lakes[li];
+                        let d_ang = (s.dir - lake.center).length();
+                        if d_ang < lake.radius_rad && s.elev_km < lake.water_level_km {
+                            let edge_t = ((lake.water_level_km - s.elev_km) / 0.04).clamp(0.0, 1.0);
+                            let lake_col = [0.11, 0.42, 0.71];
+                            let rim_col = [0.06, 0.24, 0.36];
+                            let w_col = if edge_t < 0.35 { rim_col } else { lake_col };
+                            c = [
+                                c[0] * (1.0 - edge_t) + w_col[0] * edge_t,
+                                c[1] * (1.0 - edge_t) + w_col[1] * edge_t,
+                                c[2] * (1.0 - edge_t) + w_col[2] * edge_t,
+                            ];
+                            in_water_body = true;
+                        }
                     }
+
+                    // Razor-sharp vector rivers tapered from spring -> mouth with dark bank edge
+                    if !in_water_body && !active_rivers.is_empty() {
+                        let mut best_cov = 0.0_f32;
+                        let mut best_bank = 0.0_f32;
+                        for &ri in &active_rivers {
+                            let river = &world.rivers[ri];
+                            let seg_count = river.points.len().saturating_sub(1).max(1) as f64;
+                            for (si, seg) in river.points.windows(2).enumerate() {
+                                let a = seg[0];
+                                let b = seg[1];
+                                let ab = b - a;
+                                let len2 = ab.length_squared();
+                                if len2 < 1e-14 {
+                                    continue;
+                                }
+                                let t_seg = ((s.dir - a).dot(ab) / len2).clamp(0.0, 1.0);
+                                let closest = (a + ab * t_seg).normalize();
+                                let dist_rad = (s.dir - closest).length();
+                                let progress = (si as f64 + t_seg) / seg_count;
+                                let target_km = 1.4 + progress * (river.width_km as f64 * 0.55);
+                                let half_w_rad = (0.5 * target_km / planet_r).max(texel_rad * 0.72);
+                                if dist_rad < half_w_rad + texel_rad * 1.4 {
+                                    let water_cov = ((half_w_rad + texel_rad * 0.4 - dist_rad)
+                                        / (texel_rad * 1.1))
+                                        .clamp(0.0, 1.0)
+                                        as f32;
+                                    let bank_cov = ((half_w_rad + texel_rad * 1.3 - dist_rad)
+                                        / (texel_rad * 1.0))
+                                        .clamp(0.0, 1.0)
+                                        as f32;
+                                    best_cov = best_cov.max(water_cov);
+                                    best_bank = best_bank.max(bank_cov);
+                                }
+                            }
+                        }
+                        if best_bank > 0.01 {
+                            let bank_col = [0.08, 0.28, 0.42];
+                            let water_col = [0.12, 0.47, 0.78];
+                            c = [
+                                c[0] * (1.0 - best_bank) + bank_col[0] * best_bank,
+                                c[1] * (1.0 - best_bank) + bank_col[1] * best_bank,
+                                c[2] * (1.0 - best_bank) + bank_col[2] * best_bank,
+                            ];
+                            if best_cov > 0.01 {
+                                c = [
+                                    c[0] * (1.0 - best_cov) + water_col[0] * best_cov,
+                                    c[1] * (1.0 - best_cov) + water_col[1] * best_cov,
+                                    c[2] * (1.0 - best_cov) + water_col[2] * best_cov,
+                                ];
+                            }
+                        }
+                    }
+
+                    // Sub-pixel antialiased coastline contour ink right at sea level (0.0 km)
+                    if !is_fluid && (h_l * h_r <= 0.0 || h_d * h_u <= 0.0 || s.elev_km.abs() < 0.05)
+                    {
+                        let px_dist = (s.elev_km.abs() / grad_texel.max(0.015)).min(3.0);
+                        if px_dist < 1.05 {
+                            let ink = (1.0 - px_dist / 1.05) * 0.48;
+                            let coast_ink = [0.06, 0.16, 0.22];
+                            c = [
+                                c[0] * (1.0 - ink) + coast_ink[0] * ink,
+                                c[1] * (1.0 - ink) + coast_ink[1] * ink,
+                                c[2] * (1.0 - ink) + coast_ink[2] * ink,
+                            ];
+                        }
+                    }
+
                     c
                 }
                 TileColorMode::Plates => {
-                    let c = world.plates[plate_id as usize].color;
+                    let c = world.plates[s.plate_id as usize].color;
                     [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]
                 }
-                TileColorMode::Stress => tile_stress_color(boundary, stress),
+                TileColorMode::Stress => tile_stress_color(s.boundary, s.stress),
             };
 
-            rgb[0] = rgb[0].clamp(0.0, 1.0);
-            rgb[1] = rgb[1].clamp(0.0, 1.0);
-            rgb[2] = rgb[2].clamp(0.0, 1.0);
+            // Subtle sub-LSB triangular dither eliminates 8-bit green banding on gentle slopes
+            let h = ((px.wrapping_mul(73856093) ^ py.wrapping_mul(19349663)) & 255) as f32 / 255.0;
+            let dither = (h - 0.5) * (0.9 / 255.0);
+            rgb[0] = (rgb[0] + dither).clamp(0.0, 1.0);
+            rgb[1] = (rgb[1] + dither).clamp(0.0, 1.0);
+            rgb[2] = (rgb[2] + dither).clamp(0.0, 1.0);
 
-            let elev_byte = (((elev_km + 10.0) / 20.0).clamp(0.0, 1.0) * 255.0) as u8;
+            let elev_byte = (((s.elev_km + 10.0) / 20.0).clamp(0.0, 1.0) * 255.0) as u8;
             rgba.push((rgb[0] * 255.0) as u8);
             rgba.push((rgb[1] * 255.0) as u8);
             rgba.push((rgb[2] * 255.0) as u8);
@@ -442,7 +580,7 @@ fn tile_terrain_color(
     archetype: PlanetArchetype,
     crust: CrustType,
     elev_km: f32,
-    water_flow: f32,
+    slope_mag: f32,
 ) -> [f32; 3] {
     if crust == CrustType::FluidBand {
         let t = (elev_km * 0.5 + 0.5).clamp(0.0, 1.0);
@@ -481,13 +619,14 @@ fn tile_terrain_color(
         }
     };
 
-    if water_flow > 0.05 {
-        let w = (water_flow * 0.90).clamp(0.0, 0.94);
-        let river_col = [0.13, 0.46, 0.76];
+    // Steep rocky slopes show warm bedrock even on lower ridges for crisp relief definition
+    if slope_mag > 0.045 && !matches!(archetype, PlanetArchetype::IceWorld) {
+        let rock_w = ((slope_mag - 0.045) / 0.14).clamp(0.0, 0.55);
+        let rock = [0.46, 0.42, 0.36];
         land = [
-            land[0] * (1.0 - w) + river_col[0] * w,
-            land[1] * (1.0 - w) + river_col[1] * w,
-            land[2] * (1.0 - w) + river_col[2] * w,
+            land[0] * (1.0 - rock_w) + rock[0] * rock_w,
+            land[1] * (1.0 - rock_w) + rock[1] * rock_w,
+            land[2] * (1.0 - rock_w) + rock[2] * rock_w,
         ];
     }
     land

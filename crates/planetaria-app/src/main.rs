@@ -327,7 +327,7 @@ impl PlanetariaApp {
             update_status,
             logo_tex,
             draft_config: PlanetConfig::default(),
-            draft_resolution: 128,
+            draft_resolution: 192,
             sim_job: None,
             renderer,
             active: None,
@@ -1184,8 +1184,8 @@ impl PlanetariaApp {
                                         }
                                         ui.add_space(10.0);
                                         ui.label("Grid:");
-                                        ui.selectable_value(&mut self.draft_resolution, 96, "96");
                                         ui.selectable_value(&mut self.draft_resolution, 128, "128");
+                                        ui.selectable_value(&mut self.draft_resolution, 192, "192");
                                     });
 
                                     ui.add_space(10.0);

@@ -98,8 +98,8 @@ fn vs_tile(in: VsIn) -> VsOut {
 @fragment
 fn fs_tile(in: VsOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
-    // Keep texel centers inset by half-texel to eliminate tile border clamping seams
-    let safe_uv = clamp(in.uv, vec2<f32>(0.5 / 64.0), vec2<f32>(1.0 - 0.5 / 64.0));
+    // Keep texel centers inset by half-texel (128x128 tile textures) to eliminate tile border clamping seams
+    let safe_uv = clamp(in.uv, vec2<f32>(0.5 / 128.0), vec2<f32>(1.0 - 0.5 / 128.0));
     let tex = textureSample(tile_tex, tile_sampler, safe_uv);
     let albedo = tex.rgb;
     let elev_norm = tex.a;
@@ -115,29 +115,22 @@ fn fs_tile(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }
 
-    let eps = 1.0 / 64.0;
-    let h_r = textureSample(tile_tex, tile_sampler, clamp(safe_uv + vec2<f32>(eps, 0.0), vec2<f32>(0.01), vec2<f32>(0.99))).a;
-    let h_u = textureSample(tile_tex, tile_sampler, clamp(safe_uv + vec2<f32>(0.0, eps), vec2<f32>(0.01), vec2<f32>(0.99))).a;
-    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.9);
-    let t_u = normalize(cross(n, up_ref));
-    let t_v = normalize(cross(n, t_u));
-    let grad = (t_u * (elev_norm - h_r) + t_v * (elev_norm - h_u)) * 18.0;
-
-    let is_water = elev_norm < 0.495;
-    let shaded_n = select(normalize(n + grad), n, is_water);
-    let ndotl = max(dot(shaded_n, l), 0.0);
+    // Hillshade is pre-computed at full float32 precision inside synthesize_tile;
+    // avoid differentiating quantized 8-bit tex.a which caused staircase contour rings.
+    let is_water = elev_norm < 0.4995;
+    let ndotl = max(dot(n, l), 0.0);
 
     var spec = 0.0;
     if is_water && ndotl > 0.0 {
         let h_vec = normalize(l + v);
-        spec = pow(max(dot(n, h_vec), 0.0), 52.0) * 0.38;
+        spec = pow(max(dot(n, h_vec), 0.0), 56.0) * 0.34;
     }
 
     let fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.4);
     let day_factor = smoothstep(-0.15, 0.35, dot(n, l));
-    let atmo = u.atmo_color.rgb * fresnel * (0.25 + 0.75 * day_factor) * 0.78;
+    let atmo = u.atmo_color.rgb * fresnel * (0.25 + 0.75 * day_factor) * 0.76;
 
-    let lit = albedo * (0.16 + ndotl * 0.88) + vec3<f32>(spec) + atmo;
+    let lit = albedo * (0.18 + ndotl * 0.86) + vec3<f32>(spec) + atmo;
     return vec4<f32>(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 

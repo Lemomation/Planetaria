@@ -294,9 +294,23 @@ impl TectonicTimeline {
         }
 
         let dt_drift = if active_tectonics { 0.042 } else { 0.005 };
+        let inv_rots: Vec<DMat3> = plates
+            .iter()
+            .map(|p| {
+                let omega = p.euler_pole.length();
+                if omega > 1e-6 {
+                    DMat3::from_axis_angle(p.euler_pole / omega, -omega * dt_drift)
+                } else {
+                    DMat3::IDENTITY
+                }
+            })
+            .collect();
+        let mut crust = Vec::new();
+        let mut advected_shape = shape_noise;
         let mut acc_orogen = vec![0.0f32; total];
         let mut acc_arc = vec![0.0f32; total];
         let mut acc_stress = vec![0.0f32; total];
+        let mut old_orogen = vec![0.0f32; total];
         let mut epochs = Vec::with_capacity(TIMELINE_EPOCHS);
 
         for ei in 0..TIMELINE_EPOCHS {
@@ -322,19 +336,61 @@ impl TectonicTimeline {
 
             let plate_ids = TectonicWorld::assign_plates(&dirs, &plates, seed_noise);
 
-            // Broadly smoothed continental crust (passive shelves ~260-350 km wide)
-            let mut crust: Vec<f32> = plate_ids
-                .par_iter()
-                .map(|&pid| {
-                    if plates[pid as usize].crust_type == CrustType::Continental {
-                        1.0
-                    } else {
-                        0.0
-                    }
-                })
-                .collect();
-            for _ in 0..6 {
-                crust = TectonicWorld::diffuse_scalar_field(&crust, &dirs, macro_res, 0.54);
+            if ei == 0 {
+                // Initial continental craton shields (~260-350 km passive margins)
+                crust = plate_ids
+                    .par_iter()
+                    .map(|&pid| {
+                        if plates[pid as usize].crust_type == CrustType::Continental {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect();
+                for _ in 0..5 {
+                    crust = TectonicWorld::diffuse_scalar_field(&crust, &dirs, macro_res, 0.54);
+                }
+                for i in 0..total {
+                    let cont_mask = ((crust[i] - 0.38) * 2.4).clamp(0.0, 1.0);
+                    old_orogen[i] = gauss(paleo_dist_km[i], 175.0) * cont_mask * strike_noise[i];
+                }
+            } else {
+                // Advect coherent continental crust, shoreline morphology & orogens by each plate's Euler rotation
+                let prev_crust = crust;
+                let prev_shape = advected_shape;
+                let prev_oro = acc_orogen;
+                let prev_arc = acc_arc;
+                let prev_old = old_orogen;
+
+                crust = vec![0.0f32; total];
+                advected_shape = vec![0.0f32; total];
+                acc_orogen = vec![0.0f32; total];
+                acc_arc = vec![0.0f32; total];
+                old_orogen = vec![0.0f32; total];
+
+                let advected: Vec<(f32, f32, f32, f32, f32)> = (0..total)
+                    .into_par_iter()
+                    .map(|i| {
+                        let pid = plate_ids[i] as usize;
+                        let pd = (inv_rots[pid] * dirs[i]).normalize();
+                        (
+                            TectonicWorld::bilinear_sample_field(&prev_crust, macro_res, pd)
+                                .clamp(0.0, 1.0),
+                            TectonicWorld::bilinear_sample_field(&prev_shape, macro_res, pd),
+                            TectonicWorld::bilinear_sample_field(&prev_oro, macro_res, pd),
+                            TectonicWorld::bilinear_sample_field(&prev_arc, macro_res, pd),
+                            TectonicWorld::bilinear_sample_field(&prev_old, macro_res, pd),
+                        )
+                    })
+                    .collect();
+                for (i, (c_v, s_v, o_v, a_v, old_v)) in advected.into_iter().enumerate() {
+                    crust[i] = c_v;
+                    advected_shape[i] = s_v;
+                    acc_orogen[i] = o_v;
+                    acc_arc[i] = a_v;
+                    old_orogen[i] = old_v;
+                }
             }
 
             // Detect plate boundaries & relative convergence across 8 neighbors
@@ -454,13 +510,9 @@ impl TectonicTimeline {
                 peak_stress = peak_stress.max(acc_stress[i].abs());
                 acc_orogen[i] = (acc_orogen[i] * 0.93 + inst_orogen[i] * 0.45).clamp(0.0, 1.85);
                 acc_arc[i] = (acc_arc[i] * 0.82 + inst_arc[i] * 0.45).clamp(0.0, 1.3);
-            }
-
-            // Old worn-down paleo-orogens inside continental crust
-            let mut old_orogen = vec![0.0f32; total];
-            for i in 0..total {
-                let cont_mask = ((crust[i] - 0.38) * 2.4).clamp(0.0, 1.0);
-                old_orogen[i] = gauss(paleo_dist_km[i], 175.0) * cont_mask * strike_noise[i];
+                // Rifting thins & splits continental crust; collisions thicken cratonic roots
+                crust[i] = (crust[i] - inst_rift[i] * 0.14 + inst_orogen[i] * 0.06).clamp(0.0, 1.0);
+                old_orogen[i] *= ((crust[i] - 0.30) * 2.2).clamp(0.0, 1.0);
             }
 
             // Trailing hotspot chains (e.g. Hawaii-Emperor chains across drifting plates)
@@ -495,12 +547,12 @@ impl TectonicTimeline {
                 }
             }
 
-            // Smooth continuous landness potential (no binary steps, no pinhole squaring)
+            // Smooth continuous landness potential (advected with drifting plates)
             let landness: Vec<f32> = (0..total)
                 .into_par_iter()
                 .map(|i| {
                     let base = crust[i] * 1.05 - 0.32;
-                    base + 0.42 * shape_noise[i]
+                    base + 0.42 * advected_shape[i]
                         + 0.34 * acc_orogen[i]
                         + 0.46 * acc_arc[i] * arc_breakup[i]
                         + 0.65 * hotspot[i]
@@ -524,11 +576,13 @@ impl TectonicTimeline {
             if !pure_ocean {
                 for i in 0..total {
                     let dist = (preview_land[i] - est_t).abs();
-                    if dist < 0.55 {
-                        let w = 1.0 - dist / 0.55;
-                        preview_land[i] += 0.28 * w * coast_noise[i];
+                    if dist < 0.34 {
+                        let w = 1.0 - dist / 0.34;
+                        let shield = smoothstep_f32(0.70, 0.92, crust[i]);
+                        preview_land[i] += 0.24 * w * (1.0 - shield * 0.85) * coast_noise[i];
                     }
                 }
+                TectonicWorld::cleanup_isolated_specks_8(&mut preview_land, &nbrs8, est_t);
             }
 
             let mut sorted_f = preview_land.clone();

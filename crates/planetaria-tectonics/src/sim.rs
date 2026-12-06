@@ -342,17 +342,19 @@ impl TectonicWorld {
                 .for_each(|(i, l)| {
                     let dir = work_dirs[i];
                     let dist = (*l - est_t).abs();
-                    if dist < 0.72 {
-                        let coast_w = (1.0 - dist / 0.72).powf(0.85);
+                    if dist < 0.36 {
+                        let coast_w = (1.0 - dist / 0.36).powf(1.05);
+                        let shield = Self::smoothstep_f32(0.70, 0.92, work_crust[i]);
+                        let margin = 1.0 - shield * 0.85;
                         let warp_p = DVec3::new(
                             fbm_3d(dir * 4.5, seed_noise + 401, 2),
                             fbm_3d(dir * 4.5, seed_noise + 409, 2),
                             fbm_3d(dir * 4.5, seed_noise + 419, 2),
                         ) * 0.14;
                         let wdir = (dir + warp_p).normalize();
-                        // Mandelbrot fractal shoreline (gain=0.62 -> natural gulfs, headlands & islets)
+                        // Mandelbrot fractal shoreline focused along continental margins
                         let f = fbm_3d_gain(wdir * 9.5, seed_noise + 503, 5, 0.62) as f32;
-                        *l += 0.34 * coast_w * f;
+                        *l += 0.30 * coast_w * margin * f;
                     }
                     // Break volcanic arcs & shallow shelves into natural island chains
                     if work_arc[i] > 0.05 {
@@ -442,21 +444,24 @@ impl TectonicWorld {
                 ) * 0.08;
                 let wdir = (dir + warp_p).normalize();
 
-                // Fine 512-resolution fractal coastline so shorelines never stair-step on work_res
+                // Fine 512-resolution fractal coastline restricted strictly to shoreline transitions
                 let fine_coast = fbm_3d_gain(wdir * 19.0, seed_noise + 911, 3, 0.62) as f32;
-                let coast_zone = (1.0 - (rel_l.abs() / 0.28).clamp(0.0, 1.0)).powf(1.2);
-                let rel_fine = rel_l + 0.14 * coast_zone * fine_coast;
+                let coast_zone = (1.0 - (rel_l.abs() / 0.14).clamp(0.0, 1.0)).powf(1.25);
+                let rel_fine = rel_l + 0.11 * coast_zone * fine_coast;
 
-                let mut h = if rel_fine >= 0.0 {
+                let mut h = if base >= 0.12 {
+                    // Protect inland drainage plains & uplands from sea-level pothole perforation
+                    base
+                } else if rel_fine >= 0.0 {
                     if base >= 0.0 {
                         base
                     } else {
-                        0.004 + rel_fine * 0.22
+                        0.004 + rel_fine * 0.20
                     }
                 } else if base < 0.0 {
                     base
                 } else {
-                    -0.008 + rel_fine * 0.25
+                    (-0.006 + rel_fine * 0.22).min(-0.002)
                 };
 
                 // Alpine ridge & hill micro-detail on tectonic collision belts & uplands
@@ -487,7 +492,7 @@ impl TectonicWorld {
                 * sample_vals.len() as f64) as usize)
                 .min(sample_vals.len() - 1);
             let q = sample_vals[target_idx];
-            if q.abs() > 0.04 {
+            if q.abs() > 0.06 {
                 heights_km.par_iter_mut().for_each(|h| *h -= q);
                 q
             } else {
@@ -954,21 +959,25 @@ impl TectonicWorld {
         table
     }
 
-    /// Removes ONLY completely isolated 1-cell specks (surrounded on all 8 sides) without squaring off coasts.
-    fn cleanup_isolated_specks_8(landness: &mut [f32], nbrs8: &[[usize; 8]], sea_t: f32) {
+    /// Multi-pass 8-neighbor cleanup: fills isolated 1-4 cell interior lake potholes and sea pinholes.
+    pub(crate) fn cleanup_isolated_specks_8(landness: &mut [f32], nbrs8: &[[usize; 8]], sea_t: f32) {
         let n = landness.len();
-        let prev = landness.to_vec();
-        for i in 0..n {
-            let mut land_nbrs = 0usize;
-            for &nb in &nbrs8[i] {
-                if prev[nb] >= sea_t {
-                    land_nbrs += 1;
+        let mut prev = landness.to_vec();
+        for pass in 0..3 {
+            prev.copy_from_slice(landness);
+            let fill_thresh = if pass < 2 { 6 } else { 7 };
+            for i in 0..n {
+                let mut land_nbrs = 0usize;
+                for &nb in &nbrs8[i] {
+                    if prev[nb] >= sea_t {
+                        land_nbrs += 1;
+                    }
                 }
-            }
-            if prev[i] < sea_t && land_nbrs == 8 {
-                landness[i] = sea_t + 0.02;
-            } else if prev[i] >= sea_t && land_nbrs == 0 {
-                landness[i] = sea_t - 0.02;
+                if prev[i] < sea_t && land_nbrs >= fill_thresh {
+                    landness[i] = sea_t + 0.04;
+                } else if prev[i] >= sea_t && land_nbrs <= 1 {
+                    landness[i] = sea_t - 0.04;
+                }
             }
         }
     }
@@ -1183,7 +1192,9 @@ impl TectonicWorld {
                         * ((raw - knee) / (max_land_km - knee).max(0.1)).tanh()
                 };
                 let coast_soft = 0.35 + 0.65 * Self::smoothstep_f32(0.0, 55.0, coast_km[i]);
-                elevations[i] = (0.004 + shaped * coast_soft).clamp(0.004, max_land_km);
+                let interior_floor = 0.11 * Self::smoothstep_f32(25.0, 145.0, coast_km[i]);
+                elevations[i] =
+                    (0.006 + interior_floor + shaped * coast_soft).clamp(0.006, max_land_km);
                 if river_wet && area[i] >= major_river_thresh {
                     let intensity =
                         ((area[i] / (major_river_thresh * 5.0)).sqrt()).clamp(0.28, 0.92);
@@ -1602,14 +1613,22 @@ impl TectonicWorld {
                 rng.range_f64(-1.0, 1.0),
             )
             .normalize_or_zero();
-            let speed = rng.range_f64(0.3, 1.0) * config.internal_heat_norm.sqrt();
+            let speed = rng.range_f64(0.28, 0.85) * config.internal_heat_norm.sqrt();
 
             let color = [
                 (80.0 + rng.next_f64() * 150.0) as u8,
                 (80.0 + rng.next_f64() * 150.0) as u8,
                 (80.0 + rng.next_f64() * 150.0) as u8,
             ];
-            let weight = (0.62 * (1.0 - 0.90 * rng.next_f64()).powf(-0.42)).clamp(0.55, 2.2);
+            // Earth-like plate size hierarchy: ~25% major plates, ~45% medium, ~30% microplates
+            let tier = rng.next_f64();
+            let weight = if tier < 0.25 {
+                rng.range_f64(1.65, 2.35)
+            } else if tier < 0.70 {
+                rng.range_f64(0.85, 1.40)
+            } else {
+                rng.range_f64(0.38, 0.72)
+            };
 
             plates.push(TectonicPlate {
                 id: i as u16,
@@ -1677,6 +1696,28 @@ impl TectonicWorld {
             0.5 * t + 2.0 * t2 - 1.5 * t3,
             -0.5 * t2 + 0.5 * t3,
         ]
+    }
+
+    /// Monotonic spherical bilinear sampler across cube faces (safe for multi-epoch advection).
+    pub(crate) fn bilinear_sample_field(field: &[f32], res: usize, dir: DVec3) -> f32 {
+        let (face, u, v) = sphere_to_face_uv(dir);
+        let r_f = res as f64;
+        let gx = ((u + 1.0) * 0.5 * r_f - 0.5).clamp(0.0, r_f - 1.0001);
+        let gy = ((v + 1.0) * 0.5 * r_f - 0.5).clamp(0.0, r_f - 1.0001);
+        let x0 = gx.floor() as usize;
+        let y0 = gy.floor() as usize;
+        let x1 = (x0 + 1).min(res - 1);
+        let y1 = (y0 + 1).min(res - 1);
+        let fx = (gx - x0 as f64) as f32;
+        let fy = (gy - y0 as f64) as f32;
+        let off = face.index() * res * res;
+        let s00 = field[off + y0 * res + x0];
+        let s10 = field[off + y0 * res + x1];
+        let s01 = field[off + y1 * res + x0];
+        let s11 = field[off + y1 * res + x1];
+        let top = s00 + (s10 - s00) * fx;
+        let bot = s01 + (s11 - s01) * fx;
+        top + (bot - top) * fy
     }
 
     pub(crate) fn catmull_sample_field(field: &[f32], res: usize, dir: DVec3) -> f32 {

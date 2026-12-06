@@ -484,6 +484,16 @@ impl ClimateEngine {
             }
         }
 
+        // Rasterize user-sculpted rivers into macro water_flows for riparian climate humidity
+        for river in &world.rivers {
+            for pt in &river.points {
+                let ri = TectonicWorld::dir_to_cell_index(*pt, res);
+                if elevs[ri] > 0.0 {
+                    water_flows[ri] = water_flows[ri].max(0.55);
+                }
+            }
+        }
+
         let step_rad = 2.0 / res as f64;
         let cell_km = (step_rad * radius_km) as f32;
         for &dir in &dirs {
@@ -524,8 +534,8 @@ impl ClimateEngine {
             hadley_edge_deg,
             polar_edge_deg,
         );
-        let ocean_anom = gyre.ocean_anom;
-        let summer_dry = gyre.summer_dry;
+        let ocean_anom = &gyre.ocean_anom;
+        let summer_dry = &gyre.summer_dry;
         let circumpolar_ice_isolation = gyre.circumpolar_ice_isolation;
         let polar_land_frac = gyre.polar_land_frac;
 
@@ -568,27 +578,27 @@ impl ClimateEngine {
         }
 
         let ebm_nbrs = TectonicWorld::build_neighbor_table(&ebm_dirs, ebm_res);
-        let a_rad = 203.3_f32;
-        let b_rad = 2.09_f32;
+        let a_rad = 211.0_f32;
+        let b_rad = 2.08_f32;
         // Physical spherical heat diffusion D_sph = 0.62 W/m^2/K -> k_diff = 1.0 * ebm_res^2
         let k_base = (ebm_res * ebm_res) as f32;
 
         for _outer in 0..16 {
             for i in 0..ebm_total {
                 let t_eff = t_ebm[i] - if ebm_elev[i] > 0.0 { ebm_elev[i] * 6.5 } else { 0.0 };
-                // TOA planetary albedo: open polar ocean retains deep liquid heat down to ~ -4.5 C before multiyear ice forms
+                // Calibrated TOA planetary albedo (matching Earth Bond albedo ~0.29 with atmospheric scattering)
                 ebm_albedo[i] = if ebm_elev[i] <= 0.0 {
-                    if t_eff < -8.0 {
-                        0.58
+                    if t_eff < -7.5 {
+                        0.56
                     } else if t_eff < -4.2 {
-                        0.42
+                        0.40
                     } else {
-                        0.26
+                        0.235
                     }
                 } else if t_eff < -2.5 {
-                    0.62
+                    0.58
                 } else {
-                    0.33
+                    0.280
                 };
             }
 
@@ -729,17 +739,59 @@ impl ClimateEngine {
             wind_north[i] = un / mag;
         }
 
-        // 5. Spherical Upwind Moisture Advection, Clausius-Clapeyron Evaporation & Orographic Rain Shadows
-        let mut moisture = vec![0.45f32; total];
+        // 5. Lakes, Rivers & Mountain Piedmont/Snowmelt Hydration Halos
+        let mut lake_halo = vec![0.0f32; total];
+        if !world.lakes.is_empty() {
+            for i in 0..total {
+                if elevs[i] <= 0.0 {
+                    continue;
+                }
+                let d = dirs[i];
+                let mut best = 0.0f32;
+                for lake in &world.lakes {
+                    let ang = d.distance(lake.center);
+                    let halo_rad = (lake.radius_rad * 3.8).max(320.0 / radius_km);
+                    if ang < halo_rad * 2.2 {
+                        let t = (ang / halo_rad) as f32;
+                        best = best.max((-t * t * 1.4).exp());
+                    }
+                }
+                lake_halo[i] = best;
+            }
+        }
+
+        let mut riparian_halo = water_flows.clone();
+        for _ in 0..3 {
+            riparian_halo = TectonicWorld::diffuse_scalar_field(&riparian_halo, &dirs, res, 0.45);
+        }
+        let mut mountain_halo: Vec<f32> = elevs
+            .iter()
+            .map(|&e| if e > 0.9 { ((e - 0.9) / 2.2).clamp(0.0, 1.0) } else { 0.0 })
+            .collect();
+        for _ in 0..4 {
+            mountain_halo = TectonicWorld::diffuse_scalar_field(&mountain_halo, &dirs, res, 0.50);
+        }
+
+        let mut hydro_moist = vec![0.0f32; total];
+        for i in 0..total {
+            if elevs[i] > 0.0 {
+                let rip = (riparian_halo[i] * 2.1).clamp(0.0, 1.0);
+                let mtn = (mountain_halo[i] * 1.35 * (1.0 - ((elevs[i] - 2.6).max(0.0) / 3.0).min(0.6))).clamp(0.0, 0.85);
+                hydro_moist[i] = (lake_halo[i] * 0.95 + rip * 0.65 + mtn * 0.58).clamp(0.0, 1.2);
+            }
+        }
+
+        // 6. Spherical Upwind Moisture Advection, Clausius-Clapeyron Evaporation & Orographic Rain Shadows
+        let mut moisture = vec![0.52f32; total];
         let mut lifted = vec![0.0f32; total];
         let mut raw_precip = vec![0.0f32; total];
 
         for i in 0..total {
             if elevs[i] <= 0.0 {
                 let sst = temp_mean[i];
-                let cc = (saturation_vapor_hpa(sst) / 24.0).clamp(0.18, 1.65);
-                let cur_mod = (1.0 + 0.55 * ocean_anom[i]).clamp(0.28, 1.55);
-                moisture[i] = (0.55 * cc * cur_mod).clamp(0.15, 1.45);
+                let cc = (saturation_vapor_hpa(sst) / 24.0).clamp(0.24, 1.70);
+                let cur_mod = (1.0 + 0.52 * ocean_anom[i]).clamp(0.32, 1.55);
+                moisture[i] = (0.62 * cc * cur_mod).clamp(0.22, 1.50);
             } else {
                 lifted[i] = elevs[i];
             }
@@ -765,27 +817,34 @@ impl ClimateEngine {
                 if e <= 0.0 {
                     // Air over ocean recharges toward Clausius-Clapeyron ocean saturation
                     let sst = temp_mean[i];
-                    let cc = (saturation_vapor_hpa(sst) / 24.0).clamp(0.20, 1.65);
-                    let cur_mod = (1.0 + 0.55 * ocean_anom[i]).clamp(0.28, 1.55);
-                    let target_m = (0.72 * cc * cur_mod).clamp(0.18, 1.45);
-                    let evap_rate = (0.14 + 0.20 * ramp_up(-5.0, 28.0, sst)) * cur_mod;
-                    moisture[i] = m_up + (target_m - m_up) * (evap_rate * (cell_km / 110.0)).clamp(0.05, 0.75);
+                    let cc = (saturation_vapor_hpa(sst) / 24.0).clamp(0.24, 1.70);
+                    let cur_mod = (1.0 + 0.52 * ocean_anom[i]).clamp(0.32, 1.55);
+                    let target_m = (0.78 * cc * cur_mod).clamp(0.24, 1.50);
+                    let evap_rate = (0.16 + 0.22 * ramp_up(-5.0, 28.0, sst)) * cur_mod;
+                    moisture[i] = m_up + (target_m - m_up) * (evap_rate * (cell_km / 110.0)).clamp(0.06, 0.78);
                     lifted[i] = 0.0;
                     raw_precip[i] = moisture[i];
                 } else {
-                    // Air climbing over mountain barriers drops intense windward orographic rain & leaves dry leeward shadow
+                    // Windward orographic lifting precipitates heavily while leeward descent preserves realistic rain shadow
                     let rise_km = (e - l_up).max(0.0);
-                    let new_lifted = e.max(l_up - 0.004 * cell_km);
+                    let new_lifted = e.max(l_up - 0.014 * cell_km);
                     lifted[i] = new_lifted;
 
-                    let oro_frac = (rise_km * 0.48 * (-e / 4.5).exp()).clamp(0.0, 0.65);
-                    let base_frac = (0.045 * (cell_km / 110.0)).clamp(0.015, 0.14);
+                    let oro_frac = (rise_km * 0.42 * (-e / 4.8).exp()).clamp(0.0, 0.44);
+                    let base_frac = (0.040 * (cell_km / 110.0)).clamp(0.015, 0.13);
                     let rain_out = m_up * (base_frac + oro_frac);
 
-                    raw_precip[i] = m_up * 0.45 + rain_out * 4.8;
-                    // Forest/land evapotranspiration recycles a fraction of moisture inland
-                    let recycle = 0.025 * ramp_up(0.0, 22.0, temp_mean[i]);
-                    moisture[i] = (m_up - rain_out + recycle * (0.45 - m_up).max(0.0)).clamp(0.02, 1.45);
+                    // Leeward rain shadow attenuation behind tall (> 1.4 km) ridges, damped near lakes/rivers
+                    let lee_drop = ((l_up - e - 0.35).max(0.0) / 2.2).clamp(0.0, 0.68)
+                        * (1.0 - (hydro_moist[i] * 0.75).clamp(0.0, 0.80));
+                    let oro_piedmont = hydro_moist[i] * 0.32;
+                    raw_precip[i] = (m_up * 0.58 * (1.0 - lee_drop * 0.55) + rain_out * 4.5 + oro_piedmont).max(0.04);
+
+                    // Continental evapotranspiration + lake/river vapor recharge recycles boundary-layer moisture
+                    let recycle = 0.036 * ramp_up(0.0, 22.0, temp_mean[i]);
+                    let local_evap = hydro_moist[i] * 0.12;
+                    moisture[i] = (m_up - rain_out + recycle * (0.55 - m_up).max(0.0) + local_evap * (0.85 - m_up).max(0.0))
+                        .clamp(0.06, 1.50);
                 }
             }
         }
@@ -822,21 +881,23 @@ impl ClimateEngine {
             let storm_lat = (polar_edge_deg - 11.0).max(hadley_edge_deg + 10.0);
             let storms = (-(((a - storm_lat) / 14.5).powi(2))).exp() * 0.65;
 
-            // Subtropical desert drying concentrates on western coasts (cold currents), interiors & rain shadows;
-            // warm eastern continental margins suppress subtropical drought!
+            // Subtropical desert drying concentrates on western coasts (cold currents) and leeward interiors;
+            // warm eastern continental margins, lakes & snowmelt piedmonts suppress subtropical drought!
             let sub_high_lat = (hadley_edge_deg - 4.0).max(14.0);
-            let west_interior_bias = (0.35
-                + 0.45 * ramp_up(250.0, 1100.0, coast_km[i])
+            let west_interior_bias = (0.28
+                + 0.36 * ramp_up(450.0, 1450.0, coast_km[i])
                 + 0.65 * summer_dry[i]
                 + 0.75 * (-local_cur).max(0.0)
                 - 0.85 * local_cur.max(0.0))
-            .clamp(0.08, 1.35);
-            let sub_dry = 0.56 * west_interior_bias * (-(((a - sub_high_lat) / 9.5).powi(2))).exp();
-            let polar_dry = 0.30 * ramp_up(66.0, 88.0, a);
+            .clamp(0.06, 1.30);
+            let wet_shield = (1.0 - hydro_moist[i] * 0.72).clamp(0.18, 1.0);
+            let sub_dry =
+                0.44 * west_interior_bias * wet_shield * (-(((a - sub_high_lat) / 8.5).powi(2))).exp();
+            let polar_dry = 0.28 * ramp_up(66.0, 88.0, a);
 
-            let dyn_factor = (0.52 + itcz + storms - sub_dry - polar_dry).max(0.06);
+            let dyn_factor = (0.58 + itcz + storms - sub_dry - polar_dry).max(0.08);
             let cur_rain_mod = if elevs[i] > 0.0 {
-                (1.0 + 0.82 * local_cur).clamp(0.26, 1.65)
+                (1.0 + 0.80 * local_cur).clamp(0.30, 1.65)
             } else {
                 1.0
             };
@@ -846,9 +907,11 @@ impl ClimateEngine {
                 + 0.16 * fbm_3d(dir * 6.5, seed_noise + 829, 2) as f32)
             .clamp(0.45, 1.65);
 
-            // Convert dimensionless moisture-convergence product to realistic mm/yr (desert ~40, temperate ~900, jungle ~2600+)
-            let p_mm = (raw_precip[i] * dyn_factor * cur_rain_mod * var_n * moist_scale * 1350.0 * cells[i].precip_scale)
-                .clamp(15.0, 4800.0);
+            // Convert dimensionless moisture-convergence product to realistic mm/yr + lake/mountain hydration
+            let base_mm =
+                raw_precip[i] * dyn_factor * cur_rain_mod * var_n * moist_scale * 1550.0 * cells[i].precip_scale;
+            let local_boost_mm = hydro_moist[i] * 420.0 * moist_scale * cells[i].precip_scale;
+            let p_mm = (base_mm + local_boost_mm).clamp(20.0, 4800.0);
             precip_mm[i] = p_mm;
 
             // Holdridge Biotemperature & Potential Evapotranspiration (PET)
@@ -871,8 +934,13 @@ impl ClimateEngine {
             c.precip_mm = precip_mm[i];
             c.aridity_index = aridity_index[i];
             c.ocean_current_c = ocean_anom[i] * 6.8;
-            c.wind_east = wind_east[i];
-            c.wind_north = wind_north[i];
+            if elevs[i] <= 0.0 {
+                c.wind_east = gyre.cur_east[i];
+                c.wind_north = gyre.cur_north[i];
+            } else {
+                c.wind_east = 0.0;
+                c.wind_north = 0.0;
+            }
 
             let phys_biome = classify_biome(
                 elevs[i],
@@ -934,13 +1002,16 @@ fn compute_ocean_distance_km(dirs: &[DVec3], elevs: &[f32], res: usize, radius_k
 
 struct OceanGyreSolution {
     ocean_anom: Vec<f32>,
+    cur_east: Vec<f32>,
+    cur_north: Vec<f32>,
     summer_dry: Vec<f32>,
     circumpolar_ice_isolation: (f32, f32),
     polar_land_frac: (f32, f32),
 }
 
-/// Solves wind-driven ocean gyres (warm western boundary currents, cold eastern boundary currents + upwelling,
-/// Mediterranean summer dryness, and open polar circumpolar gateways) on an auxiliary spherical lat/lon grid.
+/// Solves 2D wind-driven spherical ocean gyres via the Stommel–Sverdrup streamfunction PDE
+/// (`psi = 0` strictly on all continents/islands), computes non-penetrating coastal surface velocity,
+/// and advects sea-surface thermal anomalies along coastlines + around islands.
 fn solve_ocean_gyres(
     dirs: &[DVec3],
     elevs: &[f32],
@@ -949,9 +1020,10 @@ fn solve_ocean_gyres(
     hadley_edge_deg: f32,
     polar_edge_deg: f32,
 ) -> OceanGyreSolution {
-    let w = 240usize;
-    let h = 120usize;
-    let mut is_land = vec![false; w * h];
+    let w = 180usize;
+    let h = 90usize;
+    let n = w * h;
+    let mut is_land = vec![false; n];
     let mut polar_land_n = 0usize;
     let mut polar_tot_n = 0usize;
     let mut polar_land_s = 0usize;
@@ -982,20 +1054,20 @@ fn solve_ocean_gyres(
         }
     }
 
-    let mut cur_grid = vec![0.0f32; w * h];
-    let mut dry_grid = vec![0.0f32; w * h];
-    let mut to_land_w = vec![f32::INFINITY; w];
-    let mut to_land_e = vec![f32::INFINITY; w];
+    let mut dry_grid = vec![0.0f32; n];
     let mut to_sea_w = vec![f32::INFINITY; w];
     let mut to_sea_e = vec![f32::INFINITY; w];
 
     let mut open_north_band = false;
     let mut open_south_band = false;
+    let mut q_curl = vec![0.0f32; h];
+    let mut med_band_row = vec![0.0f32; h];
 
     for j in 0..h {
         let lat_rad = FRAC_PI_2 - ((j as f64 + 0.5) / h as f64) * PI;
         let lat_deg = lat_rad.to_degrees() as f32;
         let abs_lat = lat_deg.abs();
+        let hemi = if lat_deg >= 0.0 { 1.0_f32 } else { -1.0_f32 };
         let dx_km = ((TAU / w as f64) * radius_km as f64 * lat_rad.cos().abs()).max(5.0) as f32;
 
         // Check if this latitude band forms an unobstructed circumpolar ocean gateway
@@ -1008,53 +1080,35 @@ fn solve_ocean_gyres(
             }
         }
 
-        // Two-pass wrapping sweep along longitude
-        let mut d_lw = f32::INFINITY;
+        // Subtropical vs subpolar wind-stress curl (clockwise in NH subtropics, CCW in SH subtropics)
+        let subtrop = ramp_up(3.0, 14.0, abs_lat)
+            * ramp_down(hadley_edge_deg + 19.0, hadley_edge_deg + 4.0, abs_lat);
+        let subpol = ramp_up(hadley_edge_deg + 10.0, hadley_edge_deg + 22.0, abs_lat)
+            * ramp_down(polar_edge_deg + 16.0, polar_edge_deg - 2.0, abs_lat);
+        q_curl[j] = hemi * (subtrop - 0.80 * subpol);
+
+        med_band_row[j] = ramp_up(hadley_edge_deg - 4.0, hadley_edge_deg + 3.0, abs_lat)
+            * ramp_down(hadley_edge_deg + 17.0, hadley_edge_deg + 8.0, abs_lat);
+
+        // Two-pass wrapping sweep along longitude for land proximity (Mediterranean dry belt)
         let mut d_sw = f32::INFINITY;
         for step in 0..(w * 2) {
             let i = step % w;
             let land = is_land[j * w + i];
-            to_land_w[i] = d_lw;
             to_sea_w[i] = d_sw;
-            d_lw = if land { 0.0 } else { d_lw + dx_km };
             d_sw = if !land { 0.0 } else { d_sw + dx_km };
         }
-        let mut d_le = f32::INFINITY;
         let mut d_se = f32::INFINITY;
         for step in 0..(w * 2) {
             let i = w - 1 - (step % w);
             let land = is_land[j * w + i];
-            to_land_e[i] = d_le;
             to_sea_e[i] = d_se;
-            d_le = if land { 0.0 } else { d_le + dx_km };
             d_se = if !land { 0.0 } else { d_se + dx_km };
         }
 
-        // Subtropical gyre (+: warm western boundary / cold eastern boundary) vs Subpolar gyre (-)
-        let gyre_s = ramp_up(5.0, 15.0, abs_lat) * ramp_down(hadley_edge_deg + 19.0, hadley_edge_deg + 5.0, abs_lat)
-            - 0.78 * ramp_up(hadley_edge_deg + 12.0, hadley_edge_deg + 24.0, abs_lat) * ramp_down(polar_edge_deg + 14.0, polar_edge_deg - 2.0, abs_lat);
-
-        let med_band = ramp_up(hadley_edge_deg - 4.0, hadley_edge_deg + 3.0, abs_lat)
-            * ramp_down(hadley_edge_deg + 17.0, hadley_edge_deg + 8.0, abs_lat);
-
         for i in 0..w {
             let k = j * w + i;
-            if !is_land[k] {
-                let west_w = if to_land_w[i].is_finite() {
-                    (-to_land_w[i] / 1850.0).exp()
-                } else {
-                    0.0
-                };
-                let east_w = if to_land_e[i].is_finite() {
-                    (-to_land_e[i] / 1450.0).exp()
-                } else {
-                    0.0
-                };
-                // Equatorial warm pool & broad subtropical boundary plumes
-                let eq_warm = (-((abs_lat / 11.0).powi(2))).exp() * 0.42 * (0.4 + 0.6 * west_w);
-                cur_grid[k] = (gyre_s * (1.05 * west_w - 1.05 * east_w) + eq_warm).clamp(-1.0, 1.0);
-            } else {
-                // Continental asymmetry: western coasts & interiors are summer-dry, eastern coasts stay wet
+            if is_land[k] {
                 let west_bias = if to_sea_w[i].is_finite() && to_sea_e[i].is_finite() {
                     let tot = (to_sea_w[i] + to_sea_e[i]).max(1.0);
                     (to_sea_e[i] / tot).clamp(0.0, 1.0)
@@ -1068,14 +1122,195 @@ fn solve_ocean_gyres(
                 } else {
                     0.25
                 };
-                dry_grid[k] = med_band * sea_w * (0.25 + 0.75 * west_bias);
+                dry_grid[k] = med_band_row[j] * sea_w * (0.25 + 0.75 * west_bias);
             }
         }
     }
 
-    // Project back onto cubed sphere cells smoothly
+    // 2D Stommel-Sverdrup elliptical streamfunction solver: psi = 0 on all land boundaries
+    let mut psi = vec![0.0f32; n];
+    let dlat = (PI / h as f64) as f32;
+    let dlon = (TAU / w as f64) as f32;
+    let eps = 0.014_f32;
+    let gamma = 0.09_f32;
+
+    for _iter in 0..75 {
+        for j in 1..(h - 1) {
+            let lat_rad = FRAC_PI_2 - ((j as f64 + 0.5) / h as f64) * PI;
+            let c = (lat_rad.cos().abs() as f32).max(0.16);
+            let dx = c * dlon;
+            let dy = dlat;
+            let ax = eps / (dx * dx);
+            let ay = eps / (dy * dy);
+            let beta = 1.65 * c;
+            let bx = beta / dx;
+            let diag = 2.0 * ax + 2.0 * ay + bx + gamma;
+            let rhs_q = q_curl[j] * 1.35;
+
+            for i in 0..w {
+                let k = j * w + i;
+                if is_land[k] {
+                    psi[k] = 0.0;
+                    continue;
+                }
+                let iw = if i == 0 { w - 1 } else { i - 1 };
+                let ie = if i + 1 == w { 0 } else { i + 1 };
+                let sum = (ax + bx) * psi[j * w + ie]
+                    + ax * psi[j * w + iw]
+                    + ay * psi[(j - 1) * w + i]
+                    + ay * psi[(j + 1) * w + i]
+                    + rhs_q;
+                let target = sum / diag;
+                psi[k] = psi[k] + 1.42 * (target - psi[k]);
+            }
+        }
+    }
+
+    // Derive non-penetrating divergence-free velocity (u_east, v_north) strictly on ocean cells
+    let mut u_grid = vec![0.0f32; n];
+    let mut v_grid = vec![0.0f32; n];
+    let mut spd_grid = vec![0.0f32; n];
+    let mut p95_samples = Vec::with_capacity(n / 2);
+
+    for j in 1..(h - 1) {
+        let lat_rad = FRAC_PI_2 - ((j as f64 + 0.5) / h as f64) * PI;
+        let lat_deg = lat_rad.to_degrees() as f32;
+        let c = (lat_rad.cos().abs() as f32).max(0.16);
+        let dx2 = 2.0 * c * dlon;
+        let dy2 = 2.0 * dlat;
+        let open_band = (0..w).all(|col| !is_land[j * w + col]);
+        let acc_jet = if open_band && (42.0..=66.0).contains(&lat_deg.abs()) {
+            0.55 * (-(((lat_deg.abs() - 54.0) / 8.0).powi(2))).exp()
+        } else {
+            0.0
+        };
+
+        for i in 0..w {
+            let k = j * w + i;
+            if is_land[k] {
+                continue;
+            }
+            let iw = if i == 0 { w - 1 } else { i - 1 };
+            let ie = if i + 1 == w { 0 } else { i + 1 };
+            // North = smaller j; East = larger i
+            let u = -(psi[(j - 1) * w + i] - psi[(j + 1) * w + i]) / dy2 + acc_jet;
+            let v = (psi[j * w + ie] - psi[j * w + iw]) / dx2;
+
+            // Block any flux component pushing straight into an adjacent land wall
+            let u_blocked = if (u > 0.0 && is_land[j * w + ie]) || (u < 0.0 && is_land[j * w + iw]) {
+                u * 0.15
+            } else {
+                u
+            };
+            let v_blocked = if (v > 0.0 && is_land[(j - 1) * w + i]) || (v < 0.0 && is_land[(j + 1) * w + i]) {
+                v * 0.15
+            } else {
+                v
+            };
+
+            let spd = (u_blocked * u_blocked + v_blocked * v_blocked).sqrt();
+            u_grid[k] = u_blocked;
+            v_grid[k] = v_blocked;
+            spd_grid[k] = spd;
+            if spd > 1e-4 {
+                p95_samples.push(spd);
+            }
+        }
+    }
+
+    let vel_norm = if p95_samples.is_empty() {
+        1.0
+    } else {
+        p95_samples.sort_by(|a, b| a.total_cmp(b));
+        p95_samples[(p95_samples.len() * 90 / 100).min(p95_samples.len() - 1)].max(0.05)
+    };
+    for k in 0..n {
+        if !is_land[k] {
+            let mag = spd_grid[k];
+            let s = (mag / vel_norm).clamp(0.0, 1.35);
+            if mag > 1e-5 {
+                u_grid[k] = (u_grid[k] / mag) * s;
+                v_grid[k] = (v_grid[k] / mag) * s;
+            }
+        }
+    }
+
+    // Advect thermal anomalies exclusively over ocean cells (never across land)
+    let mut cur_grid = vec![0.0f32; n];
+    for _step in 0..32 {
+        let prev = cur_grid.clone();
+        for j in 1..(h - 1) {
+            let lat_rad = FRAC_PI_2 - ((j as f64 + 0.5) / h as f64) * PI;
+            let lat_deg = lat_rad.to_degrees() as f32;
+            let abs_lat = lat_deg.abs();
+            let hemi = if lat_deg >= 0.0 { 1.0_f32 } else { -1.0_f32 };
+            let c = (lat_rad.cos().abs() as f32).max(0.18);
+            for i in 0..w {
+                let k = j * w + i;
+                if is_land[k] {
+                    cur_grid[k] = 0.0;
+                    continue;
+                }
+                let u = u_grid[k];
+                let v = v_grid[k];
+
+                // Semi-Lagrangian bilinear trace upwind strictly within connected ocean
+                let gx_up = i as f32 - ((u / c).clamp(-1.8, 1.8)) * 0.95;
+                let gy_up = (j as f32 + v * 0.95).clamp(1.0, (h - 2) as f32);
+                let i0 = gx_up.floor() as isize;
+                let j0 = gy_up.floor() as usize;
+                let i1 = i0 + 1;
+                let j1 = (j0 + 1).min(h - 1);
+                let fx = gx_up - i0 as f32;
+                let fy = gy_up - j0 as f32;
+                let wi0 = i0.rem_euclid(w as isize) as usize;
+                let wi1 = i1.rem_euclid(w as isize) as usize;
+                let mut acc = 0.0f32;
+                let mut w_sum = 0.0f32;
+                for (col, row, wt) in [
+                    (wi0, j0, (1.0 - fx) * (1.0 - fy)),
+                    (wi1, j0, fx * (1.0 - fy)),
+                    (wi0, j1, (1.0 - fx) * fy),
+                    (wi1, j1, fx * fy),
+                ] {
+                    let idx = row * w + col;
+                    if !is_land[idx] {
+                        acc += prev[idx] * wt;
+                        w_sum += wt;
+                    }
+                }
+                let adv = if w_sum > 0.05 { acc / w_sum } else { prev[k] };
+
+                // Meridional flow carries heat poleward (+v*hemi) or cold polar water equatorward (-v*hemi)
+                let merid_force = v * hemi * (0.28 + 0.35 * ramp_up(8.0, 55.0, abs_lat));
+                // Subtropical eastern coastal upwelling cooling where flow runs equatorward along an east coast wall
+                let ie = if i + 1 == w { 0 } else { i + 1 };
+                let upwell = if is_land[j * w + ie] && (v * hemi) < -0.15 && (8.0..=38.0).contains(&abs_lat) {
+                    -0.18 * (-v * hemi).min(1.0)
+                } else {
+                    0.0
+                };
+                // Tropical warm-pool maintenance & thermal relaxation
+                let eq_pool = 0.06 * (-((abs_lat / 11.0).powi(2))).exp();
+                let target = (adv * 0.86 + merid_force * 0.24 + upwell + eq_pool).clamp(-1.0, 1.0);
+                cur_grid[k] = prev[k] + 0.45 * (target - prev[k]);
+            }
+        }
+    }
+
+    // Normalize velocity components into [-1, 1] for texture packing + sample back onto cubed sphere
+    for k in 0..n {
+        let mag = (u_grid[k] * u_grid[k] + v_grid[k] * v_grid[k]).sqrt();
+        if mag > 1.0 {
+            u_grid[k] /= mag;
+            v_grid[k] /= mag;
+        }
+    }
+
     let total = dirs.len();
     let mut ocean_anom = vec![0.0f32; total];
+    let mut cur_east = vec![0.0f32; total];
+    let mut cur_north = vec![0.0f32; total];
     let mut summer_dry = vec![0.0f32; total];
 
     let sample_grid = |grid: &[f32], dir: DVec3| -> f32 {
@@ -1101,15 +1336,24 @@ fn solve_ocean_gyres(
     };
 
     for i in 0..total {
-        ocean_anom[i] = sample_grid(&cur_grid, dirs[i]);
-        summer_dry[i] = sample_grid(&dry_grid, dirs[i]);
+        if elevs[i] <= 0.0 {
+            ocean_anom[i] = sample_grid(&cur_grid, dirs[i]);
+            cur_east[i] = sample_grid(&u_grid, dirs[i]).clamp(-1.0, 1.0);
+            cur_north[i] = sample_grid(&v_grid, dirs[i]).clamp(-1.0, 1.0);
+        } else {
+            summer_dry[i] = sample_grid(&dry_grid, dirs[i]);
+        }
     }
 
-    // Smooth spherical diffusion along ocean gyres while preserving coastal plume strength
-    ocean_anom = TectonicWorld::diffuse_scalar_field(&ocean_anom, dirs, res, 0.55);
+    // Gentle ocean-only smoothing without bleeding anomalies onto land
+    let diff = TectonicWorld::diffuse_scalar_field(&ocean_anom, dirs, res, 0.72);
     for i in 0..total {
-        if elevs[i] > 0.0 {
+        if elevs[i] <= 0.0 {
+            ocean_anom[i] = diff[i];
+        } else {
             ocean_anom[i] = 0.0;
+            cur_east[i] = 0.0;
+            cur_north[i] = 0.0;
         }
     }
 
@@ -1123,6 +1367,8 @@ fn solve_ocean_gyres(
     );
     OceanGyreSolution {
         ocean_anom,
+        cur_east,
+        cur_north,
         summer_dry,
         circumpolar_ice_isolation: iso,
         polar_land_frac: polar_land,
@@ -1282,5 +1528,56 @@ mod tests {
             sp.temp_mean_c
         );
         assert_eq!(sp.biome, BiomeId::Glacier);
+    }
+
+    #[test]
+    fn earth_like_global_mean_and_land_blocked_currents_with_lake_hydration() {
+        let mut world = TectonicWorld::generate(PlanetConfig::default(), 24);
+        assert!(
+            (9.0..=21.0).contains(&world.climate.params.mean_global_temp_c),
+            "Earth-like mean temp {} C should be temperate (~14.5 C)",
+            world.climate.params.mean_global_temp_c
+        );
+
+        // Verify currents never flow inside continental cells
+        for i in 0..world.cells.len() {
+            if world.cells[i].elevation_km > 0.0 {
+                let speed_sq =
+                    world.climate.cells[i].wind_east.powi(2) + world.climate.cells[i].wind_north.powi(2);
+                assert!(
+                    speed_sq < 1e-6,
+                    "land cell {i} should have zero ocean current flow, got {speed_sq}"
+                );
+            }
+        }
+
+        // Verify carving an inland lake significantly hydrates its immediate surroundings
+        let target_dir = DVec3::new(0.45, 0.28, 0.85).normalize();
+        for face in CubeFace::ALL {
+            for y in 0..world.resolution {
+                let v = (y as f64 + 0.5) / world.resolution as f64 * 2.0 - 1.0;
+                for x in 0..world.resolution {
+                    let u = (x as f64 + 0.5) / world.resolution as f64 * 2.0 - 1.0;
+                    let d = face_uv_to_sphere(face, u, v);
+                    let idx =
+                        face.index() * world.resolution * world.resolution + y * world.resolution + x;
+                    world.heights_km[idx] = if d.y.abs() < 0.7 && d.z > 0.25 { 0.4 } else { -3.0 };
+                }
+            }
+        }
+        world.lakes.clear();
+        world.recompute_climate();
+        let before_rain = world.sample_climate(target_dir).precip_mm;
+        world.lakes.push(crate::sim::LakeBasin {
+            center: target_dir,
+            radius_rad: 0.06,
+            water_level_km: 0.35,
+        });
+        world.recompute_climate();
+        let after_rain = world.sample_climate(target_dir).precip_mm;
+        assert!(
+            after_rain > before_rain + 120.0,
+            "lake presence should hydrate nearby continent: before {before_rain} mm -> after {after_rain} mm"
+        );
     }
 }

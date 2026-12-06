@@ -5,16 +5,17 @@ mod updater;
 
 use eframe::egui;
 use glam::{DVec3, Vec3};
-use globe_renderer::{ray_sphere_intersect_cam, GlobeCamera, StreamedGlobeRenderer, ViewMode};
+use globe_renderer::{
+    ray_sphere_intersect_cam, GlobeCamera, ShaderPreset, StreamedGlobeRenderer, ViewMode,
+};
 use planetaria_core::{
     dir_to_lat_lon, great_circle_distance_km, random_8digit_seed, DifferentiationProfile,
     PlanetArchetype, PlanetConfig, SplitMix64,
 };
 use planetaria_tectonics::{
-    delete_world, format_bytes, lat_lon_to_sphere, list_worlds, load_world_checked, save_world,
-    sector_lat_lon_bounds, upgrade_legacy_world, worlds_dir, BiomeId, DirtyFaceRects,
-    LoadWorldError, TectonicTimeline, TectonicWorld, WorldSnapshot, WorldSummary,
-    LOCAL_SECTOR_LOD, LOCAL_SECTOR_RES,
+    delete_world, format_bytes, list_worlds, load_world_checked, save_world,
+    upgrade_legacy_world, worlds_dir, BiomeId, DirtyFaceRects, LoadWorldError, TectonicTimeline,
+    TectonicWorld, WorldSnapshot, WorldSummary,
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -54,14 +55,13 @@ enum EditorTool {
     Smooth,
     Flatten,
     River,
-    RefineSector,
     PaintBiome,
     PaintClimate,
     Measure,
 }
 
 impl EditorTool {
-    const BASE_TOOLS: [EditorTool; 9] = [
+    const BASE_TOOLS: [EditorTool; 8] = [
         EditorTool::Orbit,
         EditorTool::Raise,
         EditorTool::Lower,
@@ -69,7 +69,6 @@ impl EditorTool {
         EditorTool::Smooth,
         EditorTool::Flatten,
         EditorTool::River,
-        EditorTool::RefineSector,
         EditorTool::Measure,
     ];
 
@@ -84,7 +83,6 @@ impl EditorTool {
             EditorTool::Smooth => "Smooth (S)",
             EditorTool::Flatten => "Flatten (F)",
             EditorTool::River => "River (W)",
-            EditorTool::RefineSector => "Refine Tile (D)",
             EditorTool::PaintBiome => "Biome (B)",
             EditorTool::PaintClimate => "Climate (C)",
             EditorTool::Measure => "Measure (U)",
@@ -100,7 +98,6 @@ impl EditorTool {
             EditorTool::Smooth => "Smooth Terrain",
             EditorTool::Flatten => "Flatten Terrain",
             EditorTool::River => "River & Basin Lake",
-            EditorTool::RefineSector => "Refine Region Tile",
             EditorTool::PaintBiome => "Paint Biome",
             EditorTool::PaintClimate => "Paint Local Climate",
             EditorTool::Measure => "Measure Distance",
@@ -228,12 +225,6 @@ fn draw_tool_icon(painter: &egui::Painter, rect: egui::Rect, tool: EditorTool, c
                 .collect();
             painter.add(egui::Shape::line(pts, egui::Stroke::new(2.0_f32, TEAL_BORDER)));
         }
-        EditorTool::RefineSector => {
-            let sq = egui::Rect::from_center_size(c, egui::vec2(r * 1.7, r * 1.7));
-            painter.rect_stroke(sq, 1.5, stroke);
-            painter.line_segment([egui::pos2(c.x, sq.top()), egui::pos2(c.x, sq.bottom())], stroke);
-            painter.line_segment([egui::pos2(sq.left(), c.y), egui::pos2(sq.right(), c.y)], stroke);
-        }
         EditorTool::PaintBiome => {
             let leaf = vec![
                 egui::pos2(c.x, c.y - r * 0.9),
@@ -318,6 +309,8 @@ struct PlanetariaApp {
     renderer: Option<StreamedGlobeRenderer>,
     active: Option<ActivePlanet>,
     view_mode: ViewMode,
+    shader_preset: ShaderPreset,
+    show_contours: bool,
     tool: EditorTool,
     tools_expanded: bool,
     climate_tools_open: bool,
@@ -392,6 +385,8 @@ impl PlanetariaApp {
             renderer,
             active: None,
             view_mode: ViewMode::Terrain,
+            shader_preset: ShaderPreset::Relief3D,
+            show_contours: false,
             tool: EditorTool::Orbit,
             tools_expanded: true,
             climate_tools_open: true,
@@ -1910,6 +1905,8 @@ impl PlanetariaApp {
                             ts.timeline.config.archetype,
                             ViewMode::Terrain,
                             self.timeline_tectonic_mode,
+                            self.shader_preset,
+                            self.show_contours,
                             ts.timeline.config.radius_km as f32,
                             ts.timeline.config.seed,
                             0.85,
@@ -2008,6 +2005,8 @@ impl PlanetariaApp {
                             (fd + Vec3::new(0.45, 0.55, 0.25)).normalize(),
                             ts.timeline.config.archetype,
                             self.view_mode,
+                            self.shader_preset,
+                            self.show_contours,
                             ts.timeline.config.radius_km as f32,
                             ts.timeline.config.seed,
                             0.85,
@@ -2051,8 +2050,8 @@ impl PlanetariaApp {
                     self.tool = EditorTool::Flatten;
                 } else if i.key_pressed(egui::Key::W) {
                     self.tool = EditorTool::River;
-                } else if i.key_pressed(egui::Key::D) {
-                    self.tool = EditorTool::RefineSector;
+                } else if i.key_pressed(egui::Key::O) {
+                    self.show_contours = !self.show_contours;
                 } else if i.key_pressed(egui::Key::B) {
                     self.tool = EditorTool::PaintBiome;
                     self.climate_tools_open = true;
@@ -2200,6 +2199,25 @@ impl PlanetariaApp {
                         {
                             self.show_grid = !self.show_grid;
                         }
+                        if pill_btn(
+                            ui,
+                            "Contours",
+                            self.show_contours,
+                            "Toggle Topographic & Bathymetric Contour Lines (O)",
+                        )
+                        .clicked()
+                        {
+                            self.show_contours = !self.show_contours;
+                        }
+                        for preset in [ShaderPreset::Flat2D, ShaderPreset::Relief3D] {
+                            let tip = match preset {
+                                ShaderPreset::Relief3D => "3D Shaded Cartographic Relief & Atmospheric Rim",
+                                ShaderPreset::Flat2D => "True Unlit Flat 2D Atlas Shader (Zero Fake 3D Shading)",
+                            };
+                            if pill_btn(ui, preset.label(), self.shader_preset == preset, tip).clicked() {
+                                self.shader_preset = preset;
+                            }
+                        }
                         ui.add_space(6.0);
                         for vm in [
                             ViewMode::Stress,
@@ -2213,7 +2231,7 @@ impl PlanetariaApp {
                                 ViewMode::Terrain => "Biomes & Cartographic Terrain",
                                 ViewMode::Temperature => "Mean Annual Temperature (°C)",
                                 ViewMode::Precipitation => "Annual Precipitation (mm/yr)",
-                                ViewMode::Currents => "Warm/Cold Ocean Currents & Surface Winds",
+                                ViewMode::Currents => "Warm/Cold Ocean Currents (Blocked by Land)",
                                 ViewMode::Plates => "Tectonic Plates",
                                 ViewMode::Stress => "Plate Boundary Stress & Uplift Zones",
                             };
@@ -2486,17 +2504,6 @@ impl PlanetariaApp {
                                 .size(12.5)
                                 .color(TEXT_MUTED),
                             );
-                        } else if self.tool == EditorTool::RefineSector {
-                            ui.label(
-                                egui::RichText::new(
-                                    format!(
-                                        "Click any square region tile on the globe to synthesize {}x{} coastal bays, gullies & alpine ridges inside that tile.",
-                                        LOCAL_SECTOR_RES, LOCAL_SECTOR_RES
-                                    ),
-                                )
-                                .size(12.5)
-                                .color(TEXT_MUTED),
-                            );
                         } else if self.tool == EditorTool::Measure {
                             ui.label(
                                 egui::RichText::new(
@@ -2579,13 +2586,9 @@ impl PlanetariaApp {
                             ui.label(format!("Regime: {}", d.tectonic_regime.label()));
                             ui.label(format!("Plates: {}", active.world.plates.len()));
                             ui.label(format!(
-                                "Refined Sectors: {}",
-                                active
-                                    .world
-                                    .local_sectors
-                                    .keys()
-                                    .filter(|s| s.lod == LOCAL_SECTOR_LOD)
-                                    .count()
+                                "Rivers: {}  |  Lakes: {}",
+                                active.world.rivers.len(),
+                                active.world.lakes.len()
                             ));
 
                             ui.add_space(12.0);
@@ -2802,19 +2805,6 @@ impl PlanetariaApp {
                             active.dirty = true;
                             active.needs_river_upload = true;
                         }
-                    } else if self.tool == EditorTool::RefineSector && response.clicked() {
-                        if let Some(hit) = pointer_dir {
-                            active.undo_stack.push(active.world.snapshot());
-                            active.redo_stack.clear();
-                            let w = Arc::make_mut(&mut active.world);
-                            let sid = w.refine_sector_at(hit);
-                            active.dirty = true;
-                            active.needs_sector_upload = true;
-                            self.status_toast = Some(format!(
-                                "Refined tile ({}, {}) to {}x{} local detail",
-                                sid.x, sid.y, LOCAL_SECTOR_RES, LOCAL_SECTOR_RES
-                            ));
-                        }
                     } else if self.tool == EditorTool::Measure {
                         if response.clicked_by(egui::PointerButton::Secondary) {
                             self.measure_a = None;
@@ -2878,6 +2868,8 @@ impl PlanetariaApp {
                         (fd + Vec3::new(0.45, 0.55, 0.25)).normalize(),
                         active.world.config.archetype,
                         self.view_mode,
+                        self.shader_preset,
+                        self.show_contours,
                         active.world.config.radius_km as f32,
                         active.world.config.seed,
                         1.0,
@@ -2895,55 +2887,7 @@ impl PlanetariaApp {
                 // Exact f64 unit-sphere overlay projection (zero jitter even at 32 m street zoom!)
                 let project_visible = |p: DVec3| Self::project_visible_cam(&cam, rect, p);
 
-                // 3. Highlight Refined & Hovered Quasi-Square Tiles when RefineSector tool is active
-                if self.tool == EditorTool::RefineSector {
-                    if let Some(active) = &self.active {
-                        let draw_sector_box = |sid: planetaria_core::TileId, stroke: egui::Stroke| {
-                            let (lat0, lat1, lon0, lon1) = sector_lat_lon_bounds(sid);
-                            let segs = 6usize;
-                            let mut ring = Vec::with_capacity(segs * 4 + 1);
-                            for k in 0..segs {
-                                let t = k as f64 / segs as f64;
-                                ring.push(lat_lon_to_sphere(lat0, lon0 + (lon1 - lon0) * t));
-                            }
-                            for k in 0..segs {
-                                let t = k as f64 / segs as f64;
-                                ring.push(lat_lon_to_sphere(lat0 + (lat1 - lat0) * t, lon1));
-                            }
-                            for k in 0..segs {
-                                let t = k as f64 / segs as f64;
-                                ring.push(lat_lon_to_sphere(lat1, lon1 - (lon1 - lon0) * t));
-                            }
-                            for k in 0..=segs {
-                                let t = k as f64 / segs as f64;
-                                ring.push(lat_lon_to_sphere(lat1 - (lat1 - lat0) * t, lon0));
-                            }
-                            let mut prev: Option<egui::Pos2> = None;
-                            for d in ring {
-                                if let Some(sp) = project_visible(d) {
-                                    if let Some(pp) = prev {
-                                        painter.line_segment([pp, sp], stroke);
-                                    }
-                                    prev = Some(sp);
-                                } else {
-                                    prev = None;
-                                }
-                            }
-                        };
-
-                        for &sid in active.world.local_sectors.keys() {
-                            if sid.lod == LOCAL_SECTOR_LOD {
-                                draw_sector_box(sid, egui::Stroke::new(1.5_f32, TEAL_BORDER));
-                            }
-                        }
-                        if let Some(hit) = pointer_dir {
-                            let hover_sid = TectonicWorld::dir_to_sector_id(hit);
-                            draw_sector_box(hover_sid, egui::Stroke::new(2.0_f32, GOLD_ACCENT));
-                        }
-                    }
-                }
-
-                // 4. Live Brush Cursor Ring & Fading Cursor Trail
+                // 3. Live Brush Cursor Ring & Fading Cursor Trail
                 if self.tool.is_brush() {
                     for &(trail_dir, t) in &self.brush_trail {
                         let age = ((now_sec - t) / 0.45).clamp(0.0, 1.0) as f32;
@@ -3161,18 +3105,12 @@ impl PlanetariaApp {
                         format!("{:.0} km", effective_alt_km)
                     };
                     let res = active.world.resolution;
-                    let refined_cnt = active
-                        .world
-                        .local_sectors
-                        .keys()
-                        .filter(|s| s.lod == LOCAL_SECTOR_LOD)
-                        .count();
                     let stats_str = format!(
-                        "GPU {}x{}x6  |  Rivers: {}  |  Refined Tiles: {}  |  ",
+                        "GPU {}x{}x6  |  Rivers: {}  |  Lakes: {}  |  ",
                         res,
                         res,
                         active.world.rivers.len(),
-                        refined_cnt
+                        active.world.lakes.len()
                     );
 
                     let hud_text = if let Some((lat, lon, elev, biome, temp_c, precip_mm)) =

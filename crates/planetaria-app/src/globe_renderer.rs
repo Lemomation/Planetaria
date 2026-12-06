@@ -61,6 +61,21 @@ impl ViewMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShaderPreset {
+    Relief3D,
+    Flat2D,
+}
+
+impl ShaderPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            ShaderPreset::Relief3D => "Relief 3D",
+            ShaderPreset::Flat2D => "Flat 2D",
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct SphereVertex {
@@ -515,7 +530,7 @@ fn land_color(h: f32, slope: f32, arch: f32) -> vec3<f32> {
     return col;
 }
 
-// 3D painted tree-crown stipple centered in focus-relative integer grid (jitter-free down to meters)
+// Tree-crown stipple centered in focus-relative integer grid (supports 3D shaded & Flat 2D top-down presets)
 fn trees_3d_shifted(
     p_rel: vec3<f32>,
     base_i: vec3<i32>,
@@ -523,6 +538,7 @@ fn trees_3d_shifted(
     fbase: vec3<f32>,
     east: vec3<f32>,
     north: vec3<f32>,
+    flat_2d: bool,
 ) -> vec4<f32> {
     let base_c = vec3<i32>(floor(p_rel - vec3<f32>(0.5)));
     var best_y: f32 = -1e9;
@@ -543,12 +559,18 @@ fn trees_3d_shifted(
                     let depth_key = -dot(ctr, north);
                     if depth_key > best_y {
                         best_y = depth_key;
-                        let sx = dot(dp, east) / r;
-                        let sy = dot(dp, north) / r;
-                        let lit = clamp(1.0 - length(vec2<f32>(sx + 0.28, sy - 0.32)) / 1.45, 0.0, 1.0);
-                        var col = fbase * (0.64 + 0.68 * lit) * (0.86 + 0.24 * h3.y);
                         let rim = smoothstep(0.66, 0.96, dist);
-                        col = mix(col, fbase * 0.32, rim * 0.85);
+                        var col: vec3<f32>;
+                        if flat_2d {
+                            col = fbase * (0.90 + 0.14 * h3.y);
+                            col = mix(col, fbase * 0.62, rim * 0.55);
+                        } else {
+                            let sx = dot(dp, east) / r;
+                            let sy = dot(dp, north) / r;
+                            let lit = clamp(1.0 - length(vec2<f32>(sx + 0.28, sy - 0.32)) / 1.45, 0.0, 1.0);
+                            col = fbase * (0.64 + 0.68 * lit) * (0.86 + 0.24 * h3.y);
+                            col = mix(col, fbase * 0.32, rim * 0.85);
+                        }
                         best = vec4<f32>(col, 1.0 - smoothstep(0.88, 1.0, dist));
                     }
                 }
@@ -756,6 +778,14 @@ fn precip_heatmap(precip_mm: f32) -> vec3<f32> {
     return mix(c3, c4, (t - 0.65) / 0.35);
 }
 
+fn contour_line(val: f32, interval: f32, val_fw: f32, width_px: f32) -> f32 {
+    let scaled = val / interval;
+    let dist = abs(fract(scaled + 0.5) - 0.5);
+    let fw = max(val_fw / interval, 1e-5);
+    let fade = 1.0 - smoothstep(0.18, 0.42, fw);
+    return (1.0 - smoothstep(fw * 0.20, fw * (0.25 + width_px), dist)) * fade;
+}
+
 @fragment
 fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
     let focus = normalize(u.cam_focus.xyz);
@@ -798,7 +828,13 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
     let wind_sample = textureSample(biome_cube, meta_sampler, face_uv01, face_idx);
     let paint_sample = textureSample(paint_cube, meta_sampler, face_uv01, face_idx);
 
+    let is_flat_2d = u.render_opts.z > 0.5;
+    let show_contours = u.render_opts.w > 0.5;
+
     if disc <= 0.0 {
+        if is_flat_2d {
+            return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        }
         let b_limb = max(sqrt(p_perp_sq) * one_plus_alt - 1.0, 0.0);
         let fade_k = clamp(55.0 / max(alt_rad * 0.4, 0.5), 14.0, 120.0);
         let rim_a = exp(-b_limb * fade_k) * 0.24 * u.atmo_color.a;
@@ -815,6 +851,11 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
     let l = normalize(u.light_dir.xyz);
     let view_vec = normalize(-(-focus * cos_a + ray_perp));
     let view_mode = u.params.w;
+
+    // Orthonormal (east, north, dir) tangent frame for currents & hillshade
+    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(dir.y) > 0.92);
+    let east = normalize(cross(up_ref, dir));
+    let north = normalize(cross(dir, east));
 
     // Decoded smooth continuous physical climate variables
     let temp_mean_c = clim_sample.r * 100.0 - 50.0;
@@ -841,17 +882,17 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
                 col = vec3<f32>(0.16, 0.18, 0.22);
             }
         }
-        let rim = 0.88 + 0.12 * max(dot(dir, view_vec), 0.0);
+        let rim = select(0.88 + 0.12 * max(dot(dir, view_vec), 0.0), 1.0, is_flat_2d);
         return vec4<f32>(clamp(col * rim, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }
 
-    // Temperature (1), Precipitation (2), Ocean Currents & Winds (3)
+    // Temperature (1), Precipitation (2), Ocean Currents (3)
     if view_mode > 0.5 {
         var col = temp_heatmap(temp_mean_c);
         if view_mode > 1.5 && view_mode < 2.5 {
             col = precip_heatmap(precip_mm);
         } else if view_mode > 2.5 {
-            // Vivid Warm Currents (coral-orange-gold) vs Cold Currents (arctic cyan-blue) + surface wind streamlines
+            // Vivid Warm Currents (coral-orange-gold) vs Cold Currents (arctic cyan-blue) strictly over ocean
             let cur_norm = clamp(current_c / 5.2, -1.0, 1.0);
             var sea_cur = vec3<f32>(0.03, 0.14, 0.28);
             if cur_norm > 0.0 {
@@ -859,30 +900,36 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
             } else {
                 sea_cur = mix(sea_cur, vec3<f32>(0.10, 0.76, 0.96), pow(-cur_norm, 0.8));
             }
-            let land_bg = vec3<f32>(0.15, 0.17, 0.19) * (0.82 + 0.18 * clamp(h / 4.0, 0.0, 1.0));
+            let flow_raw = vec2<f32>(wind_sample.g * 2.0 - 1.0, wind_sample.b * 2.0 - 1.0);
+            let flow_spd = length(flow_raw);
+            if flow_spd > 0.03 && land_mask < 0.95 {
+                let f_unit = east * (flow_raw.x / flow_spd) + north * (flow_raw.y / flow_spd);
+                let step_ang = clamp((px_km / radius_km) * 4.0, 0.002, 0.016);
+                var lic_acc = 0.0;
+                for (var s: i32 = -2; s <= 2; s = s + 1) {
+                    let p_s = normalize(dir + f_unit * (f32(s) * step_ang));
+                    lic_acc = lic_acc + noise3(p_s * 34.0, 773u);
+                }
+                let lic_val = lic_acc * 0.2;
+                let streak = smoothstep(0.05, 0.36, lic_val) * smoothstep(0.04, 0.35, flow_spd);
+                sea_cur = mix(sea_cur, vec3<f32>(0.90, 0.96, 1.0), streak * 0.56);
+            }
+            let land_shade = select(0.82 + 0.18 * clamp(h / 4.0, 0.0, 1.0), 1.0, is_flat_2d);
+            let land_bg = vec3<f32>(0.15, 0.17, 0.19) * land_shade;
             col = mix(sea_cur, land_bg, land_mask);
-            let we = wind_sample.g * 2.0 - 1.0;
-            let wn = wind_sample.b * 2.0 - 1.0;
-            let w_phase = (dir.x * we + dir.z * wn + dir.y * wn) * 48.0;
-            let streak = smoothstep(0.68, 0.96, sin(w_phase));
-            col = mix(col, vec3<f32>(0.88, 0.95, 1.0), streak * 0.24);
         }
         col = mix(col, ink_col, coast_ink * 0.82);
-        let rim = 0.88 + 0.12 * max(dot(dir, view_vec), 0.0);
+        let rim = select(0.88 + 0.12 * max(dot(dir, view_vec), 0.0), 1.0, is_flat_2d);
         return vec4<f32>(clamp(col * rim, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }
 
     let arch = u.params.z;
     if arch > 4.5 {
         let c = land_color(h, 0.0, arch);
-        let rim = 0.86 + 0.14 * max(dot(dir, view_vec), 0.0);
+        let rim = select(0.86 + 0.14 * max(dot(dir, view_vec), 0.0), 1.0, is_flat_2d);
         return vec4<f32>(clamp(c * rim, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }
 
-    // Orthonormal (east, north, dir) tangent frame for true NW cartographic hillshade
-    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(dir.y) > 0.92);
-    let east = normalize(cross(up_ref, dir));
-    let north = normalize(cross(dir, east));
     let px_step = clamp(dir_fw * 1.15, 0.00014, 0.0065);
     let h_e = sample_carto_elevation(normalize(dir + east * px_step), px_km, max(stress_val, 0.0));
     let h_n = sample_carto_elevation(normalize(dir + north * px_step), px_km, max(stress_val, 0.0));
@@ -891,7 +938,7 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
     let gy = (h_n - h) / step_km;
     let slope_mag = sqrt(gx * gx + gy * gy);
 
-    // Subtle micro-slope relief when zoomed below 1 km/px so close-up terrain feels alive
+    // Subtle micro-slope relief when zoomed below 1 km/px (disabled in Flat 2D preset)
     let p_tree_rel = u.tree_frac.xyz + local_delta * u.tree_frac.w;
     let p_micro_rel = p_tree_rel * 5.0;
     let micro_vis = smoothstep(0.18, 0.015, px_km);
@@ -905,7 +952,7 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
     let hill_n = normalize(vec3<f32>(-hill_gx * exag, -hill_gy * exag, 1.0));
     let hill_l = normalize(vec3<f32>(-0.62, 0.72, 0.60));
     let shade_raw = (dot(hill_n, hill_l) - hill_l.z) / (1.0 - hill_l.z);
-    let shade = shade_raw / (1.0 + abs(shade_raw) * 0.85);
+    let shade = select(shade_raw / (1.0 + abs(shade_raw) * 0.85), 0.0, is_flat_2d);
 
     // Check contour-hugging lakes
     var is_lake = false;
@@ -939,13 +986,19 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
         + ocean_regime_color(16, min(h, 0.0)) * cold_sea_w)
         / sw_sum;
 
-    // Subtle visual current streamlines on oceans where boundary currents flow strongly
+    // Subtle visual current streamlines strictly over oceans along curved flow trajectories
     let cur_mag = smoothstep(1.6, 5.2, abs(current_c));
-    if cur_mag > 0.02 {
-        let we = wind_sample.g * 2.0 - 1.0;
-        let wn = wind_sample.b * 2.0 - 1.0;
-        let cur_phase = (dir.x * we + dir.z * wn + dir.y * wn) * 56.0 + n_broad * 4.5;
-        let cur_ribbon = smoothstep(0.60, 0.95, sin(cur_phase)) * cur_mag;
+    let flow_raw = vec2<f32>(wind_sample.g * 2.0 - 1.0, wind_sample.b * 2.0 - 1.0);
+    let flow_spd = length(flow_raw);
+    if cur_mag > 0.02 && flow_spd > 0.03 && land_mask < 0.95 {
+        let f_unit = east * (flow_raw.x / flow_spd) + north * (flow_raw.y / flow_spd);
+        let step_ang = clamp((px_km / radius_km) * 3.5, 0.002, 0.014);
+        var lic_acc = 0.0;
+        for (var s: i32 = -1; s <= 1; s = s + 1) {
+            let p_s = normalize(dir + f_unit * (f32(s) * step_ang));
+            lic_acc = lic_acc + noise3(p_s * 36.0, 773u);
+        }
+        let cur_ribbon = smoothstep(0.06, 0.40, lic_acc * 0.3333) * cur_mag;
         let cur_tint = select(
             vec3<f32>(0.30, 0.66, 0.90),
             vec3<f32>(0.24, 0.84, 0.88),
@@ -960,7 +1013,10 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
         let floe = smoothstep(0.15, 0.72, sea_ice_w + n_med * 0.32 + noise3(dir * 68.0, 501u) * 0.24);
         sea_c = mix(sea_c, ocean_regime_color(17, min(h, 0.0)), floe * 0.88);
     }
-    sea_c = sea_c * (1.0 + shade * 0.14) * (0.985 + 0.03 * n_broad);
+    sea_c = sea_c * (1.0 + shade * 0.14);
+    if !is_flat_2d {
+        sea_c = sea_c * (0.985 + 0.03 * n_broad);
+    }
 
     let dist_px = h / max(h_fw, 0.0015);
     if dist_px < 0.0 && h > -0.75 && sea_ice_w < 0.45 {
@@ -1052,7 +1108,7 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
             let crowns_vis = smoothstep(0.28, 0.045, px_km);
             if crowns_vis > 0.01 {
                 let dens = mix(0.76, 0.90, trop_w * jung_w);
-                let tr_a = trees_3d_shifted(p_tree_rel, u.tree_base.xyz, dens, forest_c, east, north);
+                let tr_a = trees_3d_shifted(p_tree_rel, u.tree_base.xyz, dens, forest_c, east, north, is_flat_2d);
                 let tr_b = trees_3d_shifted(
                     p_tree_rel * 1.9 + vec3<f32>(0.23, 0.41, 0.17),
                     u.tree_base.xyz * 2,
@@ -1060,6 +1116,7 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
                     forest_c * 0.92,
                     east,
                     north,
+                    is_flat_2d,
                 );
                 let tr = mix(tr_a, tr_b, 0.38);
                 let floor_col = forest_c * 0.68 * (0.9 + 0.2 * micro_n);
@@ -1071,24 +1128,26 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
             }
         }
 
-        // Micro ground grass/pebble texture at sub-km zoom (< 150 m/px)
-        if micro_vis > 0.01 {
+        // Micro ground grass/pebble texture at sub-km zoom (< 150 m/px, skipped in unlit Flat 2D preset)
+        if !is_flat_2d && micro_vis > 0.01 {
             land_c = land_c * (1.0 + micro_n * 0.065 * micro_vis);
         }
     }
 
-    // Crisp NW cartographic mountain relief shading + cool indigo shadow tint
-    var sh = shade * (1.0 + 0.95 * forest_amt + 0.55 * snow_amt + 0.35 * smoothstep(1.2, 3.8, h));
-    sh = sh / (1.0 + abs(sh) * 0.75);
-    let shadow_tint = vec3<f32>(0.023, 0.018, 0.052);
-    if sh < 0.0 {
-        land_c = land_c * (1.0 + sh * 0.62);
-        land_c = mix(land_c, shadow_tint, clamp(-sh, 0.0, 1.0) * 0.26 * (1.0 - 0.65 * snow_amt));
-        if snow_amt > 0.05 {
-            land_c = mix(land_c, land_c * vec3<f32>(0.76, 0.85, 1.0), snow_amt * clamp(-sh * 1.8, 0.0, 1.0));
+    // Crisp NW cartographic mountain relief shading (omitted completely in Flat 2D preset)
+    if !is_flat_2d {
+        var sh = shade * (1.0 + 0.95 * forest_amt + 0.55 * snow_amt + 0.35 * smoothstep(1.2, 3.8, h));
+        sh = sh / (1.0 + abs(sh) * 0.75);
+        let shadow_tint = vec3<f32>(0.023, 0.018, 0.052);
+        if sh < 0.0 {
+            land_c = land_c * (1.0 + sh * 0.62);
+            land_c = mix(land_c, shadow_tint, clamp(-sh, 0.0, 1.0) * 0.26 * (1.0 - 0.65 * snow_amt));
+            if snow_amt > 0.05 {
+                land_c = mix(land_c, land_c * vec3<f32>(0.76, 0.85, 1.0), snow_amt * clamp(-sh * 1.8, 0.0, 1.0));
+            }
+        } else {
+            land_c = land_c * (1.0 + sh * 0.44);
         }
-    } else {
-        land_c = land_c * (1.0 + sh * 0.44);
     }
 
     var albedo = mix(sea_c, land_c, land_mask);
@@ -1098,8 +1157,24 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
     }
     albedo = mix(albedo, ink_col, coast_ink * 0.90);
 
+    // Optional cartographic elevation & bathymetric contour lines
+    if show_contours {
+        if land_mask > 0.5 && h > 0.02 {
+            let fine = select(0.0, contour_line(h, 0.1, h_fw, 0.85) * 0.18, px_km < 0.35);
+            let minor = contour_line(h, 0.5, h_fw, 0.95) * 0.26;
+            let major = contour_line(h, 2.0, h_fw, 1.40) * 0.50;
+            let c_alpha = clamp(max(major, max(minor, fine)), 0.0, 0.65);
+            albedo = mix(albedo, ink_col, c_alpha);
+        } else if land_mask <= 0.5 && h < -0.04 {
+            let shelf = contour_line(h + 0.2, 20.0, h_fw, 0.95) * 0.28;
+            let bathy = contour_line(h, 1.0, h_fw, 0.95) * 0.24;
+            let c_alpha = clamp(max(bathy, shelf), 0.0, 0.45);
+            albedo = mix(albedo, vec3<f32>(0.020, 0.075, 0.145), c_alpha);
+        }
+    }
+
     let limb = pow(max(dot(dir, view_vec), 0.0), 0.24);
-    let map_light = (0.92 + 0.08 * limb) * (0.96 + 0.04 * max(dot(dir, l), 0.0));
+    let map_light = select((0.92 + 0.08 * limb) * (0.96 + 0.04 * max(dot(dir, l), 0.0)), 1.0, is_flat_2d);
     return vec4<f32>(clamp(albedo * map_light, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 "#;
@@ -2031,12 +2106,15 @@ impl StreamedGlobeRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn build_uniforms(
         &self,
         cam: &GlobeCamera,
         light_dir: Vec3,
         archetype: PlanetArchetype,
         view_mode: ViewMode,
+        shader_preset: ShaderPreset,
+        show_contours: bool,
         radius_km: f32,
         seed: u64,
         detail_strength: f32,
@@ -2106,7 +2184,15 @@ impl StreamedGlobeRenderer {
             light_dir: [light_dir.x, light_dir.y, light_dir.z, 0.0],
             atmo_color,
             params: [self.height_res as f32, self.macro_res as f32, arch_id, vm_id],
-            render_opts: [radius_km.max(500.0), detail_strength, 0.0, 0.0],
+            render_opts: [
+                radius_km.max(500.0),
+                detail_strength,
+                match shader_preset {
+                    ShaderPreset::Relief3D => 0.0,
+                    ShaderPreset::Flat2D => 1.0,
+                },
+                if show_contours { 1.0 } else { 0.0 },
+            ],
             tree_frac: [frac.x as f32, frac.y as f32, frac.z as f32, tree_scale as f32],
             tree_base: [base_f.x as i32, base_f.y as i32, base_f.z as i32, 0],
             lake_meta: [n_lakes as u32, (seed & 0xffff_ffff) as u32, 0, 0],
@@ -2170,6 +2256,7 @@ impl StreamedGlobeRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn render_frame(
         &mut self,
         render_state: &egui_wgpu::RenderState,
@@ -2177,6 +2264,8 @@ impl StreamedGlobeRenderer {
         light_dir: Vec3,
         archetype: PlanetArchetype,
         view_mode: ViewMode,
+        shader_preset: ShaderPreset,
+        show_contours: bool,
         radius_km: f32,
         seed: u64,
         detail_strength: f32,
@@ -2189,6 +2278,8 @@ impl StreamedGlobeRenderer {
             light_dir,
             archetype,
             view_mode,
+            shader_preset,
+            show_contours,
             radius_km,
             seed,
             detail_strength,
@@ -2212,6 +2303,8 @@ impl StreamedGlobeRenderer {
         archetype: PlanetArchetype,
         left_mode: ViewMode,
         right_mode: ViewMode,
+        shader_preset: ShaderPreset,
+        show_contours: bool,
         radius_km: f32,
         seed: u64,
         detail_strength: f32,
@@ -2228,6 +2321,8 @@ impl StreamedGlobeRenderer {
             light_dir,
             archetype,
             left_mode,
+            shader_preset,
+            show_contours,
             radius_km,
             seed,
             detail_strength,
@@ -2245,6 +2340,8 @@ impl StreamedGlobeRenderer {
             light_dir,
             archetype,
             right_mode,
+            shader_preset,
+            show_contours,
             radius_km,
             seed,
             detail_strength,
@@ -2514,9 +2611,9 @@ fn preview_climate_and_biome(
                     + 5.5 * (lon * 5.0 - dir.y as f32 * 3.0).cos();
                 let lat_j = (lat_deg + wave).abs();
 
-                let t_mean = 27.5 - 39.0 * s * s
+                let t_mean = 27.5 - 40.0 * s * s
                     + ocean_warm
-                    + current_c * if elev > 0.0 { 0.65 } else { 1.0 }
+                    + current_c * if elev > 0.0 { 0.55 } else { 1.0 }
                     + 2.2 * (lon * 2.0 + dir.y as f32 * 4.0).cos()
                     - if elev > 0.0 { elev * 6.5 } else { 0.0 };
                 let t_warm = t_mean + (4.0 + 11.0 * (lat_deg / 65.0).clamp(0.0, 1.2));
@@ -2527,13 +2624,13 @@ fn preview_climate_and_biome(
                 let sub_bias = if cur_raw > 0.1 {
                     0.18
                 } else if cur_raw < -0.1 {
-                    1.05
+                    0.95
                 } else {
-                    0.52 + 0.35 * (lon * 2.0).sin()
+                    0.38 + 0.25 * (lon * 2.0).sin()
                 };
-                let sub_dry = 0.56 * sub_bias * (-(((lat_j - 25.0) / 9.5).powi(2))).exp();
+                let sub_dry = 0.44 * sub_bias * (-(((lat_j - 25.0) / 8.5).powi(2))).exp();
                 let var_m = 1.0 + 0.28 * (lon * 4.0 + dir.y as f32 * 6.0).sin();
-                let precip = ((0.55 + itcz + storms - sub_dry).max(0.06) * 1400.0 * var_m).clamp(40.0, 3200.0);
+                let precip = ((0.62 + itcz + storms - sub_dry).max(0.08) * 1550.0 * var_m).clamp(40.0, 3200.0);
                 let ai = precip / (58.93 * t_mean.clamp(0.0, 30.0)).max(120.0);
 
                 c_out.push((((t_mean + 50.0) / 100.0).clamp(0.0, 1.0) * 255.0) as u8);
@@ -2541,14 +2638,19 @@ fn preview_climate_and_biome(
                 c_out.push((((current_c + 8.0) / 16.0).clamp(0.0, 1.0) * 255.0) as u8);
                 c_out.push(((ai / 3.0).clamp(0.0, 1.0) * 255.0) as u8);
 
-                let (we, wn) = if lat_deg < 30.0 {
-                    (-0.85_f32, -0.35_f32 * dir.y.signum() as f32)
+                // Ocean-only surface current vector (0, 0 on land; deflects tangent along coasts)
+                let (ce, cn) = if elev > 0.0 {
+                    (0.0_f32, 0.0_f32)
                 } else {
-                    (0.85_f32, 0.35_f32 * dir.y.signum() as f32)
+                    let hemi = dir.y.signum() as f32;
+                    let base_e = if lat_deg < 30.0 { -0.80 } else { 0.80 };
+                    let coastal_pole = cur_raw * hemi * gyre_band * 0.85;
+                    let east_damp = if (h_west > 0.0) != (h_east > 0.0) { 0.25 } else { 1.0 };
+                    (base_e * east_damp, coastal_pole)
                 };
                 b_out.push((((t_warm + 40.0) / 90.0).clamp(0.0, 1.0) * 255.0) as u8);
-                b_out.push(((we * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8);
-                b_out.push(((wn * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8);
+                b_out.push(((ce * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8);
+                b_out.push(((cn * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8);
                 b_out.push((((t_cold + 50.0) / 90.0).clamp(0.0, 1.0) * 255.0) as u8);
             }
         }

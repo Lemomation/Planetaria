@@ -516,8 +516,18 @@ impl ClimateEngine {
         let coast_km = compute_ocean_distance_km(&dirs, &elevs, res, radius_km as f32);
 
         // 2. Ocean Gyre Solver on a 240 x 120 lat/lon grid (handles circumpolar gateways, boundary currents & polar land asymmetry)
-        let (ocean_anom, summer_dry, circumpolar_ice_isolation, polar_land_frac) =
-            solve_ocean_gyres(&dirs, &elevs, res, radius_km as f32, hadley_edge_deg, polar_edge_deg);
+        let gyre = solve_ocean_gyres(
+            &dirs,
+            &elevs,
+            res,
+            radius_km as f32,
+            hadley_edge_deg,
+            polar_edge_deg,
+        );
+        let ocean_anom = gyre.ocean_anom;
+        let summer_dry = gyre.summer_dry;
+        let circumpolar_ice_isolation = gyre.circumpolar_ice_isolation;
+        let polar_land_frac = gyre.polar_land_frac;
 
         // 3. Coupled 2D Spherical Budyko-Sellers Energy Balance Model (EBM) on grid-independent 24x24x6 cube
         let tilt_rad = (base_params.axial_tilt_deg.clamp(0.0, 45.0) as f64).to_radians();
@@ -922,6 +932,13 @@ fn compute_ocean_distance_km(dirs: &[DVec3], elevs: &[f32], res: usize, radius_k
     dist
 }
 
+struct OceanGyreSolution {
+    ocean_anom: Vec<f32>,
+    summer_dry: Vec<f32>,
+    circumpolar_ice_isolation: (f32, f32),
+    polar_land_frac: (f32, f32),
+}
+
 /// Solves wind-driven ocean gyres (warm western boundary currents, cold eastern boundary currents + upwelling,
 /// Mediterranean summer dryness, and open polar circumpolar gateways) on an auxiliary spherical lat/lon grid.
 fn solve_ocean_gyres(
@@ -931,7 +948,7 @@ fn solve_ocean_gyres(
     radius_km: f32,
     hadley_edge_deg: f32,
     polar_edge_deg: f32,
-) -> (Vec<f32>, Vec<f32>, (f32, f32), (f32, f32)) {
+) -> OceanGyreSolution {
     let w = 240usize;
     let h = 120usize;
     let mut is_land = vec![false; w * h];
@@ -1104,7 +1121,12 @@ fn solve_ocean_gyres(
         polar_land_n as f32 / polar_tot_n.max(1) as f32,
         polar_land_s as f32 / polar_tot_s.max(1) as f32,
     );
-    (ocean_anom, summer_dry, iso, polar_land)
+    OceanGyreSolution {
+        ocean_anom,
+        summer_dry,
+        circumpolar_ice_isolation: iso,
+        polar_land_frac: polar_land,
+    }
 }
 
 #[cfg(test)]

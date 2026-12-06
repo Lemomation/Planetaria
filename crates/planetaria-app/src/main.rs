@@ -4,8 +4,8 @@ mod globe_renderer;
 mod updater;
 
 use eframe::egui;
-use glam::{DVec3, Mat4, Vec3};
-use globe_renderer::{ray_sphere_intersect, StreamedGlobeRenderer, ViewMode};
+use glam::{DVec3, Vec3};
+use globe_renderer::{ray_sphere_intersect_cam, GlobeCamera, StreamedGlobeRenderer, ViewMode};
 use planetaria_core::{
     dir_to_lat_lon, great_circle_distance_km, random_8digit_seed, DifferentiationProfile,
     PlanetArchetype, PlanetConfig, SplitMix64,
@@ -61,7 +61,7 @@ enum EditorTool {
 }
 
 impl EditorTool {
-    const ALL: [EditorTool; 11] = [
+    const BASE_TOOLS: [EditorTool; 9] = [
         EditorTool::Orbit,
         EditorTool::Raise,
         EditorTool::Lower,
@@ -70,10 +70,10 @@ impl EditorTool {
         EditorTool::Flatten,
         EditorTool::River,
         EditorTool::RefineSector,
-        EditorTool::PaintBiome,
-        EditorTool::PaintClimate,
         EditorTool::Measure,
     ];
+
+    const CLIMATE_TOOLS: [EditorTool; 2] = [EditorTool::PaintBiome, EditorTool::PaintClimate];
 
     fn short_label(self) -> &'static str {
         match self {
@@ -320,6 +320,7 @@ struct PlanetariaApp {
     view_mode: ViewMode,
     tool: EditorTool,
     tools_expanded: bool,
+    climate_tools_open: bool,
     inspector_open: bool,
     show_grid: bool,
     brush_radius_deg: f32,
@@ -332,10 +333,10 @@ struct PlanetariaApp {
     auto_recompute_climate: bool,
     prev_brush_dir: Option<DVec3>,
     brush_trail: VecDeque<(DVec3, f64)>,
-    yaw: f32,
-    pitch: f32,
-    /// Zoom control in `0.02..=5.0`. Physical camera stays >= 1.045; values < 0.18 narrow optical FOV!
-    zoom_level: f32,
+    yaw: f64,
+    pitch: f64,
+    /// Logarithmic spherical altitude above unit surface (`0.000005..=5.0`, down to ~32 m street scale!).
+    zoom_level: f64,
     auto_rotate: bool,
     hover_info: Option<(f64, f64, f32, String, f32, f32)>,
     measure_a: Option<DVec3>,
@@ -393,6 +394,7 @@ impl PlanetariaApp {
             view_mode: ViewMode::Terrain,
             tool: EditorTool::Orbit,
             tools_expanded: true,
+            climate_tools_open: true,
             inspector_open: true,
             show_grid: false,
             brush_radius_deg: 4.0,
@@ -554,24 +556,58 @@ impl PlanetariaApp {
         }
     }
 
-    /// Physical camera stays safely outside r=1.045 (zero ground clipping);
-    /// zoom_level < 0.18 applies smooth telephoto optical zoom (45° down to 10°).
-    fn camera_params(&self) -> (Vec3, f32, f64) {
-        let phys_dist = (1.0 + self.zoom_level).max(1.045);
-        let fov_deg = if self.zoom_level < 0.18 {
-            45.0 * (self.zoom_level / 0.18).clamp(0.10, 1.0)
-        } else {
-            45.0
-        };
-        let fov_rad = fov_deg.to_radians();
-        let fov_scale = ((45.0_f32.to_radians() * 0.5).tan() / (fov_rad * 0.5).tan()) as f64;
-
+    /// High-precision `f64` camera basis enabling seamless zoom from orbital space down to ~32 m street scale.
+    fn camera_params(&self, aspect: f64) -> GlobeCamera {
         let cy = self.yaw.cos();
         let sy = self.yaw.sin();
         let cp = self.pitch.cos();
         let sp = self.pitch.sin();
-        let eye = Vec3::new(cp * sy, sp, cp * cy) * phys_dist;
-        (eye, fov_rad, fov_scale)
+        let focus_dir = DVec3::new(cp * sy, sp, cp * cy).normalize();
+        let forward = -focus_dir;
+        let right = forward.cross(DVec3::Y).normalize();
+        let up = right.cross(forward).normalize();
+        let alt_rad = self.zoom_level.clamp(0.000005, 5.0);
+        let tan_half_fov = (22.5_f64).to_radians().tan();
+        GlobeCamera {
+            focus_dir,
+            right,
+            up,
+            alt_rad,
+            tan_half_fov,
+            aspect: aspect.max(0.1),
+        }
+    }
+
+    fn apply_orbit_drag(&mut self, cam: &GlobeCamera, rect: egui::Rect, delta: egui::Vec2) {
+        // Exact 1:1 angular pixel-to-surface tracking down to sub-kilometer micro editing!
+        let ang_per_px =
+            ((2.0 * cam.alt_rad * cam.tan_half_fov) / (rect.height().max(1.0) as f64))
+                .clamp(1e-9, 0.012);
+        let cos_lat = cam.focus_dir.y.abs().acos().sin().max(0.18);
+        self.yaw -= (delta.x as f64) * ang_per_px / cos_lat;
+        self.pitch = (self.pitch + (delta.y as f64) * ang_per_px).clamp(-1.48, 1.48);
+    }
+
+    fn apply_scroll_zoom(&mut self, scroll: f32) {
+        let factor = (-(scroll as f64) * 0.0028).exp();
+        self.zoom_level = (self.zoom_level * factor).clamp(0.000005, 5.0);
+    }
+
+    fn project_visible_cam(cam: &GlobeCamera, rect: egui::Rect, p: DVec3) -> Option<egui::Pos2> {
+        if p.dot(cam.focus_dir) <= 0.992 / (1.0 + cam.alt_rad) {
+            return None;
+        }
+        let dp = p - cam.focus_dir;
+        let z = cam.alt_rad - dp.dot(cam.focus_dir);
+        if z <= 1e-8 {
+            return None;
+        }
+        let ndc_x = dp.dot(cam.right) / (z * cam.tan_half_fov * cam.aspect);
+        let ndc_y = dp.dot(cam.up) / (z * cam.tan_half_fov);
+        Some(egui::pos2(
+            rect.left() + ((ndc_x as f32) * 0.5 + 0.5) * rect.width(),
+            rect.top() + (0.5 - (ndc_y as f32) * 0.5) * rect.height(),
+        ))
     }
 
     fn draw_brand_header(&self, ui: &mut egui::Ui) {
@@ -1509,21 +1545,17 @@ impl PlanetariaApp {
             });
     }
 
-    fn draw_starfield(
-        &self,
-        painter: &egui::Painter,
-        rect: egui::Rect,
-        eye: Vec3,
-        proj: Mat4,
-    ) {
-        let star_vp = proj * Mat4::look_at_rh(Vec3::ZERO, -eye.normalize(), Vec3::Y);
+    fn draw_starfield(&self, painter: &egui::Painter, rect: egui::Rect, cam: &GlobeCamera) {
+        let forward = -cam.focus_dir;
         for &(s_dir, size, b) in &self.stars {
-            let clip = star_vp * s_dir.extend(1.0);
-            if clip.w > 0.0 {
-                let ndc = clip.truncate() / clip.w;
-                if ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0 {
-                    let sx = rect.left() + (ndc.x * 0.5 + 0.5) * rect.width();
-                    let sy = rect.top() + (0.5 - ndc.y * 0.5) * rect.height();
+            let sd = DVec3::new(s_dir.x as f64, s_dir.y as f64, s_dir.z as f64);
+            let fwd_d = sd.dot(forward);
+            if fwd_d > 0.05 {
+                let ndc_x = (sd.dot(cam.right) / (fwd_d * cam.tan_half_fov * cam.aspect)) as f32;
+                let ndc_y = (sd.dot(cam.up) / (fwd_d * cam.tan_half_fov)) as f32;
+                if ndc_x.abs() <= 1.0 && ndc_y.abs() <= 1.0 {
+                    let sx = rect.left() + (ndc_x * 0.5 + 0.5) * rect.width();
+                    let sy = rect.top() + (0.5 - ndc_y * 0.5) * rect.height();
                     painter.circle_filled(
                         egui::pos2(sx, sy),
                         size,
@@ -1816,9 +1848,6 @@ impl PlanetariaApp {
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 0.0, BG_SPACE);
 
-                let (eye, fov_rad, fov_scale) = self.camera_params();
-                let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
-
                 if self.timeline_split_view {
                     let mid_x = rect.center().x;
                     let left_rect = egui::Rect::from_min_max(
@@ -1830,29 +1859,22 @@ impl PlanetariaApp {
                         rect.max,
                     );
                     let half_aspect =
-                        (left_rect.width() / left_rect.height().max(1.0)).max(0.1);
-                    let proj_half = Mat4::perspective_rh(fov_rad, half_aspect, 0.005, 20.0);
-                    let mvp_half = proj_half * view;
+                        (left_rect.width() / left_rect.height().max(1.0)).max(0.1) as f64;
+                    let cam_half = self.camera_params(half_aspect);
 
-                    self.draw_starfield(&painter, left_rect, eye, proj_half);
-                    self.draw_starfield(&painter, right_rect, eye, proj_half);
+                    self.draw_starfield(&painter, left_rect, &cam_half);
+                    self.draw_starfield(&painter, right_rect, &cam_half);
 
                     if response.dragged_by(egui::PointerButton::Primary)
                         || response.dragged_by(egui::PointerButton::Secondary)
                         || response.dragged_by(egui::PointerButton::Middle)
                     {
-                        let delta = response.drag_delta();
-                        let orbit_scale =
-                            (self.zoom_level * 0.45 / fov_scale as f32).clamp(0.01, 1.0);
-                        self.yaw -= delta.x * 0.007 * orbit_scale;
-                        self.pitch =
-                            (self.pitch + delta.y * 0.007 * orbit_scale).clamp(-1.48, 1.48);
+                        self.apply_orbit_drag(&cam_half, left_rect, response.drag_delta());
                     }
                     if response.hovered() {
                         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                         if scroll.abs() > 0.1 {
-                            let step = self.zoom_level.max(0.014) * 0.003;
-                            self.zoom_level = (self.zoom_level - scroll * step).clamp(0.014, 5.0);
+                            self.apply_scroll_zoom(scroll);
                         }
                     }
 
@@ -1876,11 +1898,15 @@ impl PlanetariaApp {
                         let px_w = (rect.width() * ppp).round() as u32;
                         let px_h = (rect.height() * ppp).round() as u32;
                         renderer.ensure_size(wgpu_state, px_w, px_h);
+                        let fd = Vec3::new(
+                            cam_half.focus_dir.x as f32,
+                            cam_half.focus_dir.y as f32,
+                            cam_half.focus_dir.z as f32,
+                        );
                         renderer.render_split_frame(
                             wgpu_state,
-                            mvp_half,
-                            (eye.normalize() + Vec3::new(0.45, 0.55, 0.25)).normalize(),
-                            eye,
+                            &cam_half,
+                            (fd + Vec3::new(0.45, 0.55, 0.25)).normalize(),
                             ts.timeline.config.archetype,
                             ViewMode::Terrain,
                             self.timeline_tectonic_mode,
@@ -1933,28 +1959,21 @@ impl PlanetariaApp {
                         right_title,
                     );
                 } else {
-                    let aspect = (rect.width() / rect.height().max(1.0)).max(0.1);
-                    let proj = Mat4::perspective_rh(fov_rad, aspect, 0.005, 20.0);
-                    let mvp = proj * view;
+                    let aspect = (rect.width() / rect.height().max(1.0)).max(0.1) as f64;
+                    let cam = self.camera_params(aspect);
 
-                    self.draw_starfield(&painter, rect, eye, proj);
+                    self.draw_starfield(&painter, rect, &cam);
 
                     if response.dragged_by(egui::PointerButton::Primary)
                         || response.dragged_by(egui::PointerButton::Secondary)
                         || response.dragged_by(egui::PointerButton::Middle)
                     {
-                        let delta = response.drag_delta();
-                        let orbit_scale =
-                            (self.zoom_level * 0.45 / fov_scale as f32).clamp(0.01, 1.0);
-                        self.yaw -= delta.x * 0.007 * orbit_scale;
-                        self.pitch =
-                            (self.pitch + delta.y * 0.007 * orbit_scale).clamp(-1.48, 1.48);
+                        self.apply_orbit_drag(&cam, rect, response.drag_delta());
                     }
                     if response.hovered() {
                         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                         if scroll.abs() > 0.1 {
-                            let step = self.zoom_level.max(0.014) * 0.003;
-                            self.zoom_level = (self.zoom_level - scroll * step).clamp(0.014, 5.0);
+                            self.apply_scroll_zoom(scroll);
                         }
                     }
 
@@ -1978,11 +1997,15 @@ impl PlanetariaApp {
                         let px_w = (rect.width() * ppp).round() as u32;
                         let px_h = (rect.height() * ppp).round() as u32;
                         renderer.ensure_size(wgpu_state, px_w, px_h);
+                        let fd = Vec3::new(
+                            cam.focus_dir.x as f32,
+                            cam.focus_dir.y as f32,
+                            cam.focus_dir.z as f32,
+                        );
                         renderer.render_frame(
                             wgpu_state,
-                            mvp,
-                            (eye.normalize() + Vec3::new(0.45, 0.55, 0.25)).normalize(),
-                            eye,
+                            &cam,
+                            (fd + Vec3::new(0.45, 0.55, 0.25)).normalize(),
                             ts.timeline.config.archetype,
                             self.view_mode,
                             ts.timeline.config.radius_km as f32,
@@ -2032,8 +2055,14 @@ impl PlanetariaApp {
                     self.tool = EditorTool::RefineSector;
                 } else if i.key_pressed(egui::Key::B) {
                     self.tool = EditorTool::PaintBiome;
+                    self.climate_tools_open = true;
                 } else if i.key_pressed(egui::Key::C) {
                     self.tool = EditorTool::PaintClimate;
+                    self.climate_tools_open = true;
+                } else if i.key_pressed(egui::Key::OpenBracket) {
+                    self.brush_radius_deg = (self.brush_radius_deg * 0.5).clamp(0.00005, 20.0);
+                } else if i.key_pressed(egui::Key::CloseBracket) {
+                    self.brush_radius_deg = (self.brush_radius_deg * 2.0).clamp(0.00005, 20.0);
                 } else if i.key_pressed(egui::Key::U) {
                     self.tool = EditorTool::Measure;
                 } else if i.key_pressed(egui::Key::G) {
@@ -2060,7 +2089,7 @@ impl PlanetariaApp {
         }
 
         if self.auto_rotate {
-            self.yaw += ctx.input(|i| i.stable_dt).min(0.05) * 0.14;
+            self.yaw += (ctx.input(|i| i.stable_dt).min(0.05) * 0.14) as f64;
             ctx.request_repaint();
         }
 
@@ -2171,15 +2200,26 @@ impl PlanetariaApp {
                         {
                             self.show_grid = !self.show_grid;
                         }
-                        if pill_btn(
-                            ui,
-                            self.view_mode.label(),
-                            true,
-                            "Switch Layer View (Terrain / Temp / Precip / Currents / Plates / Stress)",
-                        )
-                        .clicked()
-                        {
-                            self.view_mode = self.view_mode.next();
+                        ui.add_space(6.0);
+                        for vm in [
+                            ViewMode::Stress,
+                            ViewMode::Plates,
+                            ViewMode::Currents,
+                            ViewMode::Precipitation,
+                            ViewMode::Temperature,
+                            ViewMode::Terrain,
+                        ] {
+                            let tip = match vm {
+                                ViewMode::Terrain => "Biomes & Cartographic Terrain",
+                                ViewMode::Temperature => "Mean Annual Temperature (°C)",
+                                ViewMode::Precipitation => "Annual Precipitation (mm/yr)",
+                                ViewMode::Currents => "Warm/Cold Ocean Currents & Surface Winds",
+                                ViewMode::Plates => "Tectonic Plates",
+                                ViewMode::Stress => "Plate Boundary Stress & Uplift Zones",
+                            };
+                            if pill_btn(ui, vm.label(), self.view_mode == vm, tip).clicked() {
+                                self.view_mode = vm;
+                            }
                         }
                     });
                 });
@@ -2204,23 +2244,15 @@ impl PlanetariaApp {
             return;
         }
 
-        // LEFT BAR: Tools Only with Custom Vector Icons
+        // LEFT BAR: Terrain Tools + Collapsible Climate Editing Menu
         let left_width = if self.tools_expanded { 176.0 } else { 54.0 };
         egui::SidePanel::left("explorer_tools_panel")
             .exact_width(left_width)
             .frame(egui::Frame::none().fill(BG_PANEL).inner_margin(8.0))
             .show(ctx, |ui| {
-                if self.tools_expanded {
-                    ui.label(
-                        egui::RichText::new("TOOLS")
-                            .size(11.0)
-                            .color(TEXT_MUTED),
-                    );
-                    ui.add_space(6.0);
-                }
-                for t in EditorTool::ALL {
-                    let selected = self.tool == t;
-                    let row_h = 34.0;
+                let draw_tool_btn = |ui: &mut egui::Ui, tool_item: EditorTool, current: &mut EditorTool| {
+                    let selected = *current == tool_item;
+                    let row_h = 32.0;
                     let row_w = ui.available_width();
                     let (rect, resp) =
                         ui.allocate_exact_size(egui::vec2(row_w, row_h), egui::Sense::click());
@@ -2238,25 +2270,79 @@ impl PlanetariaApp {
                     }
 
                     let icon_rect = egui::Rect::from_min_size(
-                        rect.min + egui::vec2(4.0, 2.0),
+                        rect.min + egui::vec2(4.0, 1.0),
                         egui::vec2(30.0, 30.0),
                     );
-                    draw_tool_icon(&painter, icon_rect, t, TEXT_LIGHT);
+                    draw_tool_icon(&painter, icon_rect, tool_item, TEXT_LIGHT);
 
                     if self.tools_expanded {
                         painter.text(
                             egui::pos2(rect.left() + 40.0, rect.center().y),
                             egui::Align2::LEFT_CENTER,
-                            t.short_label(),
+                            tool_item.short_label(),
                             egui::FontId::proportional(13.0),
                             TEXT_LIGHT,
                         );
                     }
-                    if resp.on_hover_text(t.short_label()).clicked() {
-                        self.tool = t;
+                    if resp.on_hover_text(tool_item.short_label()).clicked() {
+                        *current = tool_item;
                     }
                     ui.add_space(4.0);
-                }
+                };
+
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if self.tools_expanded {
+                        ui.label(
+                            egui::RichText::new("TOOLS")
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(6.0);
+                    }
+                    for t in EditorTool::BASE_TOOLS {
+                        draw_tool_btn(ui, t, &mut self.tool);
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    // Collapsible Climate Tools Menu
+                    let clim_header = if self.tools_expanded {
+                        if self.climate_tools_open {
+                            "v Climate Tools"
+                        } else {
+                            "> Climate Tools"
+                        }
+                    } else if self.climate_tools_open {
+                        "v"
+                    } else {
+                        ">"
+                    };
+                    let hdr_btn = egui::Button::new(
+                        egui::RichText::new(clim_header)
+                            .size(12.0)
+                            .strong()
+                            .color(TEAL_BORDER),
+                    )
+                    .fill(BG_SEARCH)
+                    .rounding(6.0)
+                    .min_size(egui::vec2(ui.available_width(), 26.0));
+                    if ui
+                        .add(hdr_btn)
+                        .on_hover_text("Toggle Climate & Biome Editing Tools")
+                        .clicked()
+                    {
+                        self.climate_tools_open = !self.climate_tools_open;
+                    }
+
+                    if self.climate_tools_open {
+                        ui.add_space(4.0);
+                        for t in EditorTool::CLIMATE_TOOLS {
+                            draw_tool_btn(ui, t, &mut self.tool);
+                        }
+                    }
+                });
             });
 
         // RIGHT BAR: Inspector Menu (Tool Options + Climate Controls + Telemetry + Notes)
@@ -2298,10 +2384,32 @@ impl PlanetariaApp {
                             }
 
                             ui.add(
-                                egui::Slider::new(&mut self.brush_radius_deg, 0.15..=20.0)
+                                egui::Slider::new(&mut self.brush_radius_deg, 0.00005..=20.0)
                                     .logarithmic(true)
+                                    .max_decimals(5)
                                     .text("Radius (deg)"),
                             );
+                            if let Some(active) = &self.active {
+                                let r_km = (self.brush_radius_deg as f64).to_radians()
+                                    * active.world.config.radius_km;
+                                let r_str = if r_km < 1.0 {
+                                    format!("Brush Radius: {:.0} m", r_km * 1000.0)
+                                } else {
+                                    format!("Brush Radius: {:.2} km", r_km)
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(r_str).size(11.5).color(TEXT_MUTED));
+                                    if ui
+                                        .small_button("Fit View")
+                                        .on_hover_text("Match brush size to current camera zoom ([ / ] keys halve/double)")
+                                        .clicked()
+                                    {
+                                        let deg = ((self.zoom_level * 0.085).to_degrees())
+                                            .clamp(0.00005, 20.0) as f32;
+                                        self.brush_radius_deg = deg;
+                                    }
+                                });
+                            }
 
                             if self.tool == EditorTool::PaintBiome {
                                 ui.add_space(6.0);
@@ -2522,37 +2630,30 @@ impl PlanetariaApp {
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 0.0, BG_SPACE);
 
-                let aspect = (rect.width() / rect.height().max(1.0)).max(0.1);
-                let (eye, fov_rad, fov_scale) = self.camera_params();
-                let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
-                let proj = Mat4::perspective_rh(fov_rad, aspect, 0.005, 20.0);
-                let mvp = proj * view;
+                let aspect = (rect.width() / rect.height().max(1.0)).max(0.1) as f64;
+                let cam = self.camera_params(aspect);
 
                 // 1. Parallax 3D Starfield
-                self.draw_starfield(&painter, rect, eye, proj);
+                self.draw_starfield(&painter, rect, &cam);
 
-                // Orbit & Zoom controls
+                // Orbit & Zoom controls (exact 1:1 mouse-to-surface tracking down to sub-km!)
                 let orbit_drag = response.dragged_by(egui::PointerButton::Secondary)
                     || response.dragged_by(egui::PointerButton::Middle)
                     || (response.dragged_by(egui::PointerButton::Primary)
                         && self.tool == EditorTool::Orbit);
                 if orbit_drag {
-                    let delta = response.drag_delta();
-                    let orbit_scale = (self.zoom_level * 0.45 / fov_scale as f32).clamp(0.01, 1.0);
-                    self.yaw -= delta.x * 0.007 * orbit_scale;
-                    self.pitch = (self.pitch + delta.y * 0.007 * orbit_scale).clamp(-1.48, 1.48);
+                    self.apply_orbit_drag(&cam, rect, response.drag_delta());
                     self.auto_rotate = false;
                 }
 
                 if response.hovered() {
                     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                     if scroll.abs() > 0.1 {
-                        let step = self.zoom_level.max(0.014) * 0.003;
-                        self.zoom_level = (self.zoom_level - scroll * step).clamp(0.014, 5.0);
+                        self.apply_scroll_zoom(scroll);
                     }
                 }
 
-                // Exact analytical raycast matching active optical FOV & safe camera distance
+                // Exact cancellation-free analytical raycast at all altitudes down to ~32 m
                 let pointer_pos = ctx
                     .pointer_latest_pos()
                     .filter(|p| rect.contains(*p))
@@ -2560,20 +2661,14 @@ impl PlanetariaApp {
                     .or_else(|| response.interact_pointer_pos());
 
                 let pointer_dir = pointer_pos.and_then(|pos| {
-                    let ndc_x = ((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0;
-                    let ndc_y = 1.0 - ((pos.y - rect.top()) / rect.height()) * 2.0;
-                    let forward = (-eye).normalize();
-                    let right = forward.cross(Vec3::Y).normalize();
-                    let up = right.cross(forward).normalize();
-                    let tan_half_fov = (fov_rad * 0.5).tan();
+                    let ndc_x = (((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0) as f64;
+                    let ndc_y = (1.0 - ((pos.y - rect.top()) / rect.height()) * 2.0) as f64;
+                    let forward = -cam.focus_dir;
                     let ray_dir = (forward
-                        + right * (ndc_x * aspect * tan_half_fov)
-                        + up * (ndc_y * tan_half_fov))
+                        + cam.right * (ndc_x * cam.aspect * cam.tan_half_fov)
+                        + cam.up * (ndc_y * cam.tan_half_fov))
                         .normalize();
-                    ray_sphere_intersect(
-                        DVec3::new(eye.x as f64, eye.y as f64, eye.z as f64),
-                        DVec3::new(ray_dir.x as f64, ray_dir.y as f64, ray_dir.z as f64),
-                    )
+                    ray_sphere_intersect_cam(cam.focus_dir, cam.alt_rad, ray_dir)
                 });
 
                 if let (Some(dir), Some(active)) = (pointer_dir, &self.active) {
@@ -2772,11 +2867,15 @@ impl PlanetariaApp {
                     let px_w = (rect.width() * ppp).round() as u32;
                     let px_h = (rect.height() * ppp).round() as u32;
                     renderer.ensure_size(wgpu_state, px_w, px_h);
+                    let fd = Vec3::new(
+                        cam.focus_dir.x as f32,
+                        cam.focus_dir.y as f32,
+                        cam.focus_dir.z as f32,
+                    );
                     renderer.render_frame(
                         wgpu_state,
-                        mvp,
-                        (eye.normalize() + Vec3::new(0.45, 0.55, 0.25)).normalize(),
-                        eye,
+                        &cam,
+                        (fd + Vec3::new(0.45, 0.55, 0.25)).normalize(),
                         active.world.config.archetype,
                         self.view_mode,
                         active.world.config.radius_km as f32,
@@ -2793,21 +2892,8 @@ impl PlanetariaApp {
                     );
                 }
 
-                // Exact unit-sphere overlay projection (r = 1.000 -> zero parallax offset at close zoom!)
-                let project_visible = |p: Vec3| -> Option<egui::Pos2> {
-                    if p.dot(eye) <= 1.0 {
-                        return None;
-                    }
-                    let c = mvp * p.extend(1.0);
-                    if c.w <= 0.0 {
-                        return None;
-                    }
-                    let ndc = c.truncate() / c.w;
-                    Some(egui::pos2(
-                        rect.left() + (ndc.x * 0.5 + 0.5) * rect.width(),
-                        rect.top() + (0.5 - ndc.y * 0.5) * rect.height(),
-                    ))
-                };
+                // Exact f64 unit-sphere overlay projection (zero jitter even at 32 m street zoom!)
+                let project_visible = |p: DVec3| Self::project_visible_cam(&cam, rect, p);
 
                 // 3. Highlight Refined & Hovered Quasi-Square Tiles when RefineSector tool is active
                 if self.tool == EditorTool::RefineSector {
@@ -2834,8 +2920,7 @@ impl PlanetariaApp {
                             }
                             let mut prev: Option<egui::Pos2> = None;
                             for d in ring {
-                                let p = Vec3::new(d.x as f32, d.y as f32, d.z as f32);
-                                if let Some(sp) = project_visible(p) {
+                                if let Some(sp) = project_visible(d) {
                                     if let Some(pp) = prev {
                                         painter.line_segment([pp, sp], stroke);
                                     }
@@ -2863,12 +2948,7 @@ impl PlanetariaApp {
                     for &(trail_dir, t) in &self.brush_trail {
                         let age = ((now_sec - t) / 0.45).clamp(0.0, 1.0) as f32;
                         let alpha = ((1.0 - age) * 180.0) as u8;
-                        let vt = Vec3::new(
-                            trail_dir.x as f32,
-                            trail_dir.y as f32,
-                            trail_dir.z as f32,
-                        );
-                        if let Some(pt) = project_visible(vt) {
+                        if let Some(pt) = project_visible(trail_dir) {
                             painter.circle_filled(
                                 pt,
                                 3.5 * (1.0 - age * 0.5),
@@ -2887,12 +2967,11 @@ impl PlanetariaApp {
                         let tu = hit.cross(ref_up).normalize();
                         let tv = hit.cross(tu).normalize();
                         let mut prev: Option<egui::Pos2> = None;
-                        for k in 0..=36 {
-                            let ang = (k as f64 / 36.0) * std::f64::consts::TAU;
+                        for k in 0..=48 {
+                            let ang = (k as f64 / 48.0) * std::f64::consts::TAU;
                             let tangent = tu * ang.cos() + tv * ang.sin();
                             let rim = (hit * rad.cos() + tangent * rad.sin()).normalize();
-                            let vr = Vec3::new(rim.x as f32, rim.y as f32, rim.z as f32);
-                            if let Some(sp) = project_visible(vr) {
+                            if let Some(sp) = project_visible(rim) {
                                 if let Some(pp) = prev {
                                     painter.line_segment(
                                         [pp, sp],
@@ -2914,7 +2993,7 @@ impl PlanetariaApp {
                     let grid_stroke = egui::Stroke::new(1.0_f32, subtle_line);
 
                     for lat_deg in [-60, -30, 0, 30, 60] {
-                        let lat = (lat_deg as f32).to_radians();
+                        let lat = (lat_deg as f64).to_radians();
                         let stroke = if lat_deg == 0 {
                             equator_stroke
                         } else {
@@ -2922,8 +3001,8 @@ impl PlanetariaApp {
                         };
                         let mut prev: Option<egui::Pos2> = None;
                         for step in 0..=72 {
-                            let lon = (step as f32 / 72.0) * std::f32::consts::TAU;
-                            let p = Vec3::new(
+                            let lon = (step as f64 / 72.0) * std::f64::consts::TAU;
+                            let p = DVec3::new(
                                 lat.cos() * lon.cos(),
                                 lat.sin(),
                                 lat.cos() * lon.sin(),
@@ -2940,7 +3019,7 @@ impl PlanetariaApp {
                     }
 
                     for lon_deg in (0..360).step_by(30) {
-                        let lon = (lon_deg as f32).to_radians();
+                        let lon = (lon_deg as f64).to_radians();
                         let stroke = if lon_deg == 0 {
                             egui::Stroke::new(1.4_f32, TEAL_BORDER)
                         } else {
@@ -2948,9 +3027,9 @@ impl PlanetariaApp {
                         };
                         let mut prev: Option<egui::Pos2> = None;
                         for step in 0..=48 {
-                            let lat = -std::f32::consts::FRAC_PI_2
-                                + (step as f32 / 48.0) * std::f32::consts::PI;
-                            let p = Vec3::new(
+                            let lat = -std::f64::consts::FRAC_PI_2
+                                + (step as f64 / 48.0) * std::f64::consts::PI;
+                            let p = DVec3::new(
                                 lat.cos() * lon.cos(),
                                 lat.sin(),
                                 lat.cos() * lon.sin(),
@@ -2966,7 +3045,7 @@ impl PlanetariaApp {
                         }
                     }
 
-                    if let Some(np) = project_visible(Vec3::Y) {
+                    if let Some(np) = project_visible(DVec3::Y) {
                         painter.circle_filled(np, 5.0, GOLD_ACCENT);
                         painter.text(
                             np + egui::vec2(8.0, -4.0),
@@ -2976,7 +3055,7 @@ impl PlanetariaApp {
                             GOLD_ACCENT,
                         );
                     }
-                    if let Some(sp) = project_visible(-Vec3::Y) {
+                    if let Some(sp) = project_visible(DVec3::NEG_Y) {
                         painter.circle_filled(sp, 5.0, GOLD_ACCENT);
                         painter.text(
                             sp + egui::vec2(8.0, 4.0),
@@ -2986,7 +3065,7 @@ impl PlanetariaApp {
                             GOLD_ACCENT,
                         );
                     }
-                    let eq_dir = Vec3::new(eye.x, 0.0, eye.z).normalize_or_zero();
+                    let eq_dir = DVec3::new(cam.focus_dir.x, 0.0, cam.focus_dir.z).normalize_or_zero();
                     if eq_dir.length_squared() > 0.5 {
                         if let Some(ep) = project_visible(eq_dir) {
                             painter.text(
@@ -3002,19 +3081,16 @@ impl PlanetariaApp {
 
                 // 6. On-Globe Distance Measurement Arc + Exact Surface Pins + Reset Pill
                 if let Some(a) = self.measure_a {
-                    let va = Vec3::new(a.x as f32, a.y as f32, a.z as f32);
-                    if let Some(pa) = project_visible(va) {
+                    if let Some(pa) = project_visible(a) {
                         painter.circle_filled(pa, 5.0, GOLD_ACCENT);
                         painter.circle_stroke(pa, 6.5, egui::Stroke::new(1.5_f32, BG_SPACE));
                     }
                     if let (Some(b), Some(active)) = (self.measure_b, &self.active) {
-                        let vb = Vec3::new(b.x as f32, b.y as f32, b.z as f32);
                         let mut prev: Option<egui::Pos2> = None;
                         for i in 0..=32 {
                             let t = i as f64 / 32.0;
                             let p = a.lerp(b, t).normalize();
-                            let vp = Vec3::new(p.x as f32, p.y as f32, p.z as f32);
-                            if let Some(sp) = project_visible(vp) {
+                            if let Some(sp) = project_visible(p) {
                                 if let Some(pp) = prev {
                                     painter.line_segment(
                                         [pp, sp],
@@ -3026,16 +3102,22 @@ impl PlanetariaApp {
                                 prev = None;
                             }
                         }
-                        if let Some(pb) = project_visible(vb) {
+                        if let Some(pb) = project_visible(b) {
                             painter.circle_filled(pb, 5.0, GOLD_ACCENT);
                             painter.circle_stroke(pb, 6.5, egui::Stroke::new(1.5_f32, BG_SPACE));
                         }
 
                         let mid = a.lerp(b, 0.5).normalize();
-                        let vmid = Vec3::new(mid.x as f32, mid.y as f32, mid.z as f32);
-                        if let Some(pm) = project_visible(vmid) {
+                        if let Some(pm) = project_visible(mid) {
                             let km =
                                 great_circle_distance_km(a, b, active.world.config.radius_km);
+                            let dist_label = if km < 1.0 {
+                                format!("{:.0} m", km * 1000.0)
+                            } else if km < 25.0 {
+                                format!("{:.2} km", km)
+                            } else {
+                                format!("{:.1} km", km)
+                            };
                             let area_id = egui::Id::new("on_globe_measure_pill");
                             egui::Area::new(area_id)
                                 .fixed_pos(pm + egui::vec2(-65.0, -36.0))
@@ -3048,7 +3130,7 @@ impl PlanetariaApp {
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
                                                 ui.label(
-                                                    egui::RichText::new(format!("{:.1} km", km))
+                                                    egui::RichText::new(dist_label)
                                                         .size(13.0)
                                                         .strong()
                                                         .color(TEXT_LIGHT),
@@ -3070,8 +3152,14 @@ impl PlanetariaApp {
 
                 // 7. Bottom Telemetry + GPU Engine Stats
                 if let Some(active) = &self.active {
-                    let effective_alt_km =
-                        (self.zoom_level as f64) * active.world.config.radius_km;
+                    let effective_alt_km = self.zoom_level * active.world.config.radius_km;
+                    let alt_str = if effective_alt_km < 1.0 {
+                        format!("{:.0} m", effective_alt_km * 1000.0)
+                    } else if effective_alt_km < 25.0 {
+                        format!("{:.2} km", effective_alt_km)
+                    } else {
+                        format!("{:.0} km", effective_alt_km)
+                    };
                     let res = active.world.resolution;
                     let refined_cnt = active
                         .world
@@ -3091,13 +3179,13 @@ impl PlanetariaApp {
                         &self.hover_info
                     {
                         format!(
-                            "{}Alt: {:.0} km  |  {:.1}°, {:.1}°  |  Elev: {:.2} km  |  {:.1} C  |  {:.0} mm  |  {}",
-                            stats_str, effective_alt_km, lat, lon, elev, temp_c, precip_mm, biome
+                            "{}Alt: {}  |  {:.3}°, {:.3}°  |  Elev: {:.2} km  |  {:.1} C  |  {:.0} mm  |  {}",
+                            stats_str, alt_str, lat, lon, elev, temp_c, precip_mm, biome
                         )
                     } else {
                         format!(
-                            "{}View Alt: {:.0} km   |   Scroll: Zoom  |  Right-drag: Orbit",
-                            stats_str, effective_alt_km
+                            "{}View Alt: {}   |   Scroll: Zoom  |  Right-drag: Orbit",
+                            stats_str, alt_str
                         )
                     };
                     painter.text(

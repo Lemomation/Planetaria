@@ -325,13 +325,13 @@ pub fn classify_biome(
 ) -> BiomeId {
     if elev_km <= 0.0 {
         let sst = temp_mean_c;
-        if sst < -1.8 && temp_cold_c < -3.5 {
+        if (sst < -4.5 && temp_cold_c < -11.5) || sst < -6.2 {
             return BiomeId::SeaIce;
         }
-        if sst >= 21.0 || (sst >= 16.0 && ocean_current_c >= 2.2) {
+        if sst >= 21.0 || (sst >= 14.5 && ocean_current_c >= 2.0) {
             return BiomeId::WarmOcean;
         }
-        if sst < 6.5 || (sst < 12.0 && ocean_current_c <= -2.2) {
+        if sst < 7.0 || (sst < 14.0 && ocean_current_c <= -2.0) {
             return BiomeId::ColdOcean;
         }
         return BiomeId::TemperateOcean;
@@ -515,8 +515,8 @@ impl ClimateEngine {
         // 1. Geodesic distance from ocean (km) for continental interiority / thermal swing
         let coast_km = compute_ocean_distance_km(&dirs, &elevs, res, radius_km as f32);
 
-        // 2. Ocean Gyre Solver on a 240 x 120 lat/lon grid (handles circumpolar gateways & boundary currents)
-        let (ocean_anom, summer_dry, circumpolar_ice_isolation) =
+        // 2. Ocean Gyre Solver on a 240 x 120 lat/lon grid (handles circumpolar gateways, boundary currents & polar land asymmetry)
+        let (ocean_anom, summer_dry, circumpolar_ice_isolation, polar_land_frac) =
             solve_ocean_gyres(&dirs, &elevs, res, radius_km as f32, hadley_edge_deg, polar_edge_deg);
 
         // 3. Coupled 2D Spherical Budyko-Sellers Energy Balance Model (EBM) on grid-independent 24x24x6 cube
@@ -566,12 +566,14 @@ impl ClimateEngine {
         for _outer in 0..16 {
             for i in 0..ebm_total {
                 let t_eff = t_ebm[i] - if ebm_elev[i] > 0.0 { ebm_elev[i] * 6.5 } else { 0.0 };
-                // TOA planetary albedo (surface + cloud fraction) matching Earth ~0.30 mean
+                // TOA planetary albedo: open polar ocean retains deep liquid heat down to ~ -4.5 C before multiyear ice forms
                 ebm_albedo[i] = if ebm_elev[i] <= 0.0 {
-                    if t_eff < -1.8 {
+                    if t_eff < -8.0 {
                         0.58
+                    } else if t_eff < -4.2 {
+                        0.42
                     } else {
-                        0.27
+                        0.26
                     }
                 } else if t_eff < -2.5 {
                     0.62
@@ -584,10 +586,20 @@ impl ClimateEngine {
             for _inner in 0..16 {
                 for i in 0..ebm_total {
                     let lat_rad = ebm_dirs[i].y.clamp(-1.0, 1.0).asin();
-                    let hemi_iso = if lat_rad >= 0.0 {
-                        circumpolar_ice_isolation.0
+                    let lat_deg = lat_rad.to_degrees() as f32;
+                    let (hemi_iso, hemi_land) = if lat_deg >= 0.0 {
+                        (circumpolar_ice_isolation.0, polar_land_frac.0)
                     } else {
-                        circumpolar_ice_isolation.1
+                        (circumpolar_ice_isolation.1, polar_land_frac.1)
+                    };
+                    // Open polar ocean receives extra meridional ocean heat transport (Earth Arctic vs Antarctica)
+                    let polar_w = ramp_up(60.0, 86.0, lat_deg.abs());
+                    let open_ocean_bonus = if ebm_elev[i] <= 0.0 && hemi_land < 0.20 && hemi_iso < 0.5 {
+                        11.0 * (1.0 - hemi_land / 0.20) * polar_w
+                    } else if hemi_land > 0.28 {
+                        -8.0 * ((hemi_land - 0.28) / 0.72).min(1.0) * polar_w
+                    } else {
+                        0.0
                     };
                     let iso_damp = if lat_rad.abs() > 0.95 {
                         1.0 - 0.35 * hemi_iso
@@ -601,7 +613,9 @@ impl ClimateEngine {
                             + t_ebm[ebm_nbrs[i][2]]
                             + t_ebm[ebm_nbrs[i][3]]);
                     let absorbed = ebm_insol[i] * (1.0 - ebm_albedo[i]);
-                    let t_target = (absorbed - a_rad + delta_gh + k_diff * avg_nbr) / (b_rad + k_diff);
+                    let t_target =
+                        (absorbed - a_rad + delta_gh + open_ocean_bonus + k_diff * avg_nbr)
+                            / (b_rad + k_diff);
                     t_ebm[i] = (t_ebm[i] + 1.45 * (t_target - t_ebm[i])).clamp(-95.0, 75.0);
                 }
             }
@@ -612,14 +626,17 @@ impl ClimateEngine {
             t_sea_c.push(TectonicWorld::catmull_sample_field(&t_ebm, ebm_res, dir));
         }
 
-        // Apply elevation lapse rate, ocean current thermal anomalies, and seasonal continental swing
+        let seed_noise = world.config.seed;
+
+        // Apply elevation lapse rate, ocean current thermal anomalies, regional thermal variation, & seasonal swing
         let mut temp_mean = vec![0.0f32; total];
         let mut temp_warm = vec![0.0f32; total];
         let mut temp_cold = vec![0.0f32; total];
 
         for i in 0..total {
             let e = elevs[i];
-            let lat_deg = dirs[i].y.clamp(-1.0, 1.0).asin().to_degrees() as f32;
+            let dir = dirs[i];
+            let lat_deg = dir.y.clamp(-1.0, 1.0).asin().to_degrees() as f32;
             let abs_lat = lat_deg.abs();
             let is_land = e > 0.0;
 
@@ -630,12 +647,14 @@ impl ClimateEngine {
                 0.0
             };
             let current_t = if is_land {
-                ocean_anom[i] * 4.5 * (-coast_km[i] / 420.0).exp()
+                ocean_anom[i] * 5.2 * (-coast_km[i] / 520.0).exp()
             } else {
-                ocean_anom[i] * 5.2
+                ocean_anom[i] * 6.8
             };
+            // Regional synoptic & topographic microclimate variability breaks horizontal isotherms
+            let reg_temp_n = 2.4 * fbm_3d(dir * 2.8, seed_noise + 787, 3) as f32;
 
-            let tm = t_sea_c[i] - lapse - interior_cool + current_t + cells[i].temp_offset_c;
+            let tm = t_sea_c[i] - lapse - interior_cool + current_t + reg_temp_n + cells[i].temp_offset_c;
             temp_mean[i] = tm;
 
             // Seasonal swing driven by orbital insolation ratio & continentality (ocean thermal inertia vs land)
@@ -650,12 +669,13 @@ impl ClimateEngine {
             temp_cold[i] = tm - half_swing;
         }
 
-        // 4. Surface Winds (Rotation-scaled Trades / Westerlies / Polar Easterlies + Summer Monsoons)
+        // 4. Surface Winds (Rotation-scaled Trades / Westerlies / Polar Easterlies + Rossby Waves + Monsoons)
         let mut wind_east = vec![0.0f32; total];
         let mut wind_north = vec![0.0f32; total];
 
         for i in 0..total {
-            let lat_deg = dirs[i].y.clamp(-1.0, 1.0).asin().to_degrees() as f32;
+            let dir = dirs[i];
+            let lat_deg = dir.y.clamp(-1.0, 1.0).asin().to_degrees() as f32;
             let abs_lat = lat_deg.abs();
             let hemi = if lat_deg >= 0.0 { 1.0_f32 } else { -1.0_f32 };
 
@@ -670,20 +690,26 @@ impl ClimateEngine {
                 (-0.78_f32, -0.35_f32 * hemi)
             };
 
+            // Planetary Rossby wave meandering breaks straight zonal moisture belts
+            let lon = dir.z.atan2(dir.x) as f32;
+            let wave_phase = (seed_noise % 360) as f32 * 0.01745;
+            let rossby = 0.42 * (lon * 3.0 + wave_phase).sin()
+                + 0.25 * (lon * 4.0 - wave_phase * 0.7 + dir.y as f32 * 2.2).cos();
+            un += rossby * (0.55 + 0.45 * ramp_up(15.0, 50.0, abs_lat));
+
             // Monsoon onshore deflection near heated subtropical/temperate continental interiors
-            if elevs[i] > 0.0 && abs_lat > 8.0 && abs_lat < 45.0 && coast_km[i] < 1100.0 {
-                let ref_up = if dirs[i].y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
-                let east_v = ref_up.cross(dirs[i]).normalize_or_zero();
-                let north_v = dirs[i].cross(east_v).normalize_or_zero();
-                // Push wind gently uphill/inland along coast-distance gradient
-                let ci_e = TectonicWorld::dir_to_cell_index((dirs[i] + east_v * step_rad).normalize(), res);
-                let ci_w = TectonicWorld::dir_to_cell_index((dirs[i] - east_v * step_rad).normalize(), res);
-                let ci_n = TectonicWorld::dir_to_cell_index((dirs[i] + north_v * step_rad).normalize(), res);
-                let ci_s = TectonicWorld::dir_to_cell_index((dirs[i] - north_v * step_rad).normalize(), res);
+            if elevs[i] > 0.0 && abs_lat > 6.0 && abs_lat < 48.0 && coast_km[i] < 1350.0 {
+                let ref_up = if dir.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
+                let east_v = ref_up.cross(dir).normalize_or_zero();
+                let north_v = dir.cross(east_v).normalize_or_zero();
+                let ci_e = TectonicWorld::dir_to_cell_index((dir + east_v * step_rad).normalize(), res);
+                let ci_w = TectonicWorld::dir_to_cell_index((dir - east_v * step_rad).normalize(), res);
+                let ci_n = TectonicWorld::dir_to_cell_index((dir + north_v * step_rad).normalize(), res);
+                let ci_s = TectonicWorld::dir_to_cell_index((dir - north_v * step_rad).normalize(), res);
                 let in_e = coast_km[ci_e] - coast_km[ci_w];
                 let in_n = coast_km[ci_n] - coast_km[ci_s];
                 let in_len = (in_e * in_e + in_n * in_n).sqrt().max(1e-3);
-                let monsoon_w = 0.32 * ramp_up(12.0, 30.0, temp_warm[i]);
+                let monsoon_w = 0.42 * ramp_up(12.0, 30.0, temp_warm[i]);
                 ue += (in_e / in_len) * monsoon_w;
                 un += (in_n / in_len) * monsoon_w;
             }
@@ -754,12 +780,11 @@ impl ClimateEngine {
             }
         }
 
-        // Combine advected moisture with Hadley rising/sinking convergence & cold-current marine stability
-        let seed_noise = world.config.seed;
+        // Combine advected moisture with Rossby-perturbed Hadley/Ferrel convergence & warm/cold current asymmetry
         let moist_scale = base_params.moisture_scale.clamp(0.1, 2.5);
         let sea_mask: Vec<f32> = elevs.iter().map(|&e| if e <= 0.0 { 1.0 } else { 0.0 }).collect();
-        let cur_blur = TectonicWorld::diffuse_scalar_field(&ocean_anom, &dirs, res, 0.45);
-        let sea_blur = TectonicWorld::diffuse_scalar_field(&sea_mask, &dirs, res, 0.45);
+        let cur_blur = TectonicWorld::diffuse_scalar_field(&ocean_anom, &dirs, res, 0.55);
+        let sea_blur = TectonicWorld::diffuse_scalar_field(&sea_mask, &dirs, res, 0.55);
 
         let mut precip_mm = vec![0.0f32; total];
         let mut aridity_index = vec![1.0f32; total];
@@ -768,33 +793,48 @@ impl ClimateEngine {
         for i in 0..total {
             let dir = dirs[i];
             let lat_deg = dir.y.clamp(-1.0, 1.0).asin().to_degrees() as f32;
-            let lat_jitter = lat_deg + 8.5 * fbm_3d(dir * 1.8, seed_noise + 809, 3) as f32;
+            // Broad planetary Rossby & continent wave perturbation eliminates straight zonal climate bands
+            let lat_jitter = lat_deg
+                + 15.0 * fbm_3d(dir * 1.5, seed_noise + 809, 3) as f32
+                + 6.0 * fbm_3d(dir * 3.4, seed_noise + 811, 2) as f32;
             let a = lat_jitter.abs();
 
             let local_cur = if elevs[i] <= 0.0 {
                 ocean_anom[i]
             } else if sea_blur[i] > 0.01 {
-                (cur_blur[i] / sea_blur[i]) * (-coast_km[i] / 950.0).exp()
+                (cur_blur[i] / sea_blur[i]) * (-coast_km[i] / 1200.0).exp()
             } else {
                 0.0
             };
 
-            // Zonal dynamical convergence: wet ITCZ (0 deg) & storm tracks (~polar_edge - 12), dry subtropical high (~hadley_edge - 4)
-            let itcz = (-((lat_jitter / 11.5).powi(2))).exp() * 1.05;
+            // ITCZ & storm tracks with regional eddy variance
+            let itcz = (-((lat_jitter / 12.5).powi(2))).exp() * 0.92;
             let storm_lat = (polar_edge_deg - 11.0).max(hadley_edge_deg + 10.0);
-            let storms = (-(((a - storm_lat) / 13.5).powi(2))).exp() * 0.68;
-            let sub_high_lat = (hadley_edge_deg - 4.0).max(14.0);
-            let sub_dry_amp = 0.48 * (1.0 + 0.65 * (-local_cur).max(0.0) - 0.85 * local_cur.max(0.0));
-            let sub_dry = sub_dry_amp * (-(((a - sub_high_lat) / 8.5).powi(2))).exp();
-            let polar_dry = 0.35 * ramp_up(64.0, 86.0, a);
+            let storms = (-(((a - storm_lat) / 14.5).powi(2))).exp() * 0.65;
 
-            let dyn_factor = (0.48 + itcz + storms - sub_dry - polar_dry).max(0.06);
+            // Subtropical desert drying concentrates on western coasts (cold currents), interiors & rain shadows;
+            // warm eastern continental margins suppress subtropical drought!
+            let sub_high_lat = (hadley_edge_deg - 4.0).max(14.0);
+            let west_interior_bias = (0.35
+                + 0.45 * ramp_up(250.0, 1100.0, coast_km[i])
+                + 0.65 * summer_dry[i]
+                + 0.75 * (-local_cur).max(0.0)
+                - 0.85 * local_cur.max(0.0))
+            .clamp(0.08, 1.35);
+            let sub_dry = 0.56 * west_interior_bias * (-(((a - sub_high_lat) / 9.5).powi(2))).exp();
+            let polar_dry = 0.30 * ramp_up(66.0, 88.0, a);
+
+            let dyn_factor = (0.52 + itcz + storms - sub_dry - polar_dry).max(0.06);
             let cur_rain_mod = if elevs[i] > 0.0 {
-                (1.0 + 0.70 * local_cur).clamp(0.28, 1.55)
+                (1.0 + 0.82 * local_cur).clamp(0.26, 1.65)
             } else {
                 1.0
             };
-            let var_n = 1.0 + 0.25 * fbm_3d(dir * 3.0, seed_noise + 823, 3) as f32;
+            // Multi-scale ecological & microclimate patchiness
+            let var_n = (1.0
+                + 0.34 * fbm_3d(dir * 2.6, seed_noise + 823, 3) as f32
+                + 0.16 * fbm_3d(dir * 6.5, seed_noise + 829, 2) as f32)
+            .clamp(0.45, 1.65);
 
             // Convert dimensionless moisture-convergence product to realistic mm/yr (desert ~40, temperate ~900, jungle ~2600+)
             let p_mm = (raw_precip[i] * dyn_factor * cur_rain_mod * var_n * moist_scale * 1350.0 * cells[i].precip_scale)
@@ -820,7 +860,7 @@ impl ClimateEngine {
             c.temp_cold_c = temp_cold[i];
             c.precip_mm = precip_mm[i];
             c.aridity_index = aridity_index[i];
-            c.ocean_current_c = ocean_anom[i] * 5.2;
+            c.ocean_current_c = ocean_anom[i] * 6.8;
             c.wind_east = wind_east[i];
             c.wind_north = wind_north[i];
 
@@ -891,20 +931,37 @@ fn solve_ocean_gyres(
     radius_km: f32,
     hadley_edge_deg: f32,
     polar_edge_deg: f32,
-) -> (Vec<f32>, Vec<f32>, (f32, f32)) {
+) -> (Vec<f32>, Vec<f32>, (f32, f32), (f32, f32)) {
     let w = 240usize;
     let h = 120usize;
     let mut is_land = vec![false; w * h];
+    let mut polar_land_n = 0usize;
+    let mut polar_tot_n = 0usize;
+    let mut polar_land_s = 0usize;
+    let mut polar_tot_s = 0usize;
 
     for j in 0..h {
         let lat = FRAC_PI_2 - ((j as f64 + 0.5) / h as f64) * PI;
         let cl = lat.cos();
         let sl = lat.sin();
+        let lat_deg = lat.to_degrees();
         for i in 0..w {
             let lon = PI - ((i as f64 + 0.5) / w as f64) * TAU;
             let d = DVec3::new(cl * lon.cos(), sl, cl * lon.sin()).normalize();
             let idx = TectonicWorld::dir_to_cell_index(d, res);
-            is_land[j * w + i] = elevs[idx] > 0.0;
+            let land = elevs[idx] > 0.0;
+            is_land[j * w + i] = land;
+            if lat_deg >= 68.0 {
+                polar_tot_n += 1;
+                if land {
+                    polar_land_n += 1;
+                }
+            } else if lat_deg <= -68.0 {
+                polar_tot_s += 1;
+                if land {
+                    polar_land_s += 1;
+                }
+            }
         }
     }
 
@@ -913,6 +970,7 @@ fn solve_ocean_gyres(
     let mut to_land_w = vec![f32::INFINITY; w];
     let mut to_land_e = vec![f32::INFINITY; w];
     let mut to_sea_w = vec![f32::INFINITY; w];
+    let mut to_sea_e = vec![f32::INFINITY; w];
 
     let mut open_north_band = false;
     let mut open_south_band = false;
@@ -945,40 +1003,55 @@ fn solve_ocean_gyres(
             d_sw = if !land { 0.0 } else { d_sw + dx_km };
         }
         let mut d_le = f32::INFINITY;
+        let mut d_se = f32::INFINITY;
         for step in 0..(w * 2) {
             let i = w - 1 - (step % w);
             let land = is_land[j * w + i];
             to_land_e[i] = d_le;
+            to_sea_e[i] = d_se;
             d_le = if land { 0.0 } else { d_le + dx_km };
+            d_se = if !land { 0.0 } else { d_se + dx_km };
         }
 
-        // Subtropical gyre (+) vs Subpolar gyre (-)
-        let gyre_s = ramp_up(6.0, 16.0, abs_lat) * ramp_down(hadley_edge_deg + 16.0, hadley_edge_deg + 4.0, abs_lat)
-            - 0.72 * ramp_up(hadley_edge_deg + 10.0, hadley_edge_deg + 20.0, abs_lat) * ramp_down(polar_edge_deg + 10.0, polar_edge_deg - 4.0, abs_lat);
+        // Subtropical gyre (+: warm western boundary / cold eastern boundary) vs Subpolar gyre (-)
+        let gyre_s = ramp_up(5.0, 15.0, abs_lat) * ramp_down(hadley_edge_deg + 19.0, hadley_edge_deg + 5.0, abs_lat)
+            - 0.78 * ramp_up(hadley_edge_deg + 12.0, hadley_edge_deg + 24.0, abs_lat) * ramp_down(polar_edge_deg + 14.0, polar_edge_deg - 2.0, abs_lat);
 
-        let med_band = ramp_up(hadley_edge_deg - 2.0, hadley_edge_deg + 4.0, abs_lat)
-            * ramp_down(hadley_edge_deg + 16.0, hadley_edge_deg + 8.0, abs_lat);
+        let med_band = ramp_up(hadley_edge_deg - 4.0, hadley_edge_deg + 3.0, abs_lat)
+            * ramp_down(hadley_edge_deg + 17.0, hadley_edge_deg + 8.0, abs_lat);
 
         for i in 0..w {
             let k = j * w + i;
             if !is_land[k] {
-                // Western boundary (land to west, d_lw small) is warm in subtropical gyres;
-                // Eastern boundary (land to east, d_le small) is cold/upwelling in subtropical gyres.
                 let west_w = if to_land_w[i].is_finite() {
-                    (-to_land_w[i] / 1350.0).exp()
+                    (-to_land_w[i] / 1850.0).exp()
                 } else {
                     0.0
                 };
                 let east_w = if to_land_e[i].is_finite() {
-                    (-to_land_e[i] / 1050.0).exp()
+                    (-to_land_e[i] / 1450.0).exp()
                 } else {
                     0.0
                 };
-                // Equatorial warm pool near eastern coasts
-                let eq_warm = (-((abs_lat / 10.0).powi(2))).exp() * 0.35 * west_w;
-                cur_grid[k] = (gyre_s * (0.95 * west_w - east_w) + eq_warm).clamp(-1.0, 1.0);
-            } else if med_band > 0.0 && to_sea_w[i].is_finite() {
-                dry_grid[k] = med_band * (-to_sea_w[i] / 700.0).exp();
+                // Equatorial warm pool & broad subtropical boundary plumes
+                let eq_warm = (-((abs_lat / 11.0).powi(2))).exp() * 0.42 * (0.4 + 0.6 * west_w);
+                cur_grid[k] = (gyre_s * (1.05 * west_w - 1.05 * east_w) + eq_warm).clamp(-1.0, 1.0);
+            } else {
+                // Continental asymmetry: western coasts & interiors are summer-dry, eastern coasts stay wet
+                let west_bias = if to_sea_w[i].is_finite() && to_sea_e[i].is_finite() {
+                    let tot = (to_sea_w[i] + to_sea_e[i]).max(1.0);
+                    (to_sea_e[i] / tot).clamp(0.0, 1.0)
+                } else if to_sea_w[i].is_finite() {
+                    1.0
+                } else {
+                    0.3
+                };
+                let sea_w = if to_sea_w[i].is_finite() {
+                    (-to_sea_w[i] / 900.0).exp()
+                } else {
+                    0.25
+                };
+                dry_grid[k] = med_band * sea_w * (0.25 + 0.75 * west_bias);
             }
         }
     }
@@ -1015,8 +1088,8 @@ fn solve_ocean_gyres(
         summer_dry[i] = sample_grid(&dry_grid, dirs[i]);
     }
 
-    // Mild spherical diffusion on ocean currents so boundary anomalies blend cleanly
-    ocean_anom = TectonicWorld::diffuse_scalar_field(&ocean_anom, dirs, res, 0.50);
+    // Smooth spherical diffusion along ocean gyres while preserving coastal plume strength
+    ocean_anom = TectonicWorld::diffuse_scalar_field(&ocean_anom, dirs, res, 0.55);
     for i in 0..total {
         if elevs[i] > 0.0 {
             ocean_anom[i] = 0.0;
@@ -1027,7 +1100,11 @@ fn solve_ocean_gyres(
         if open_north_band { 1.0 } else { 0.0 },
         if open_south_band { 1.0 } else { 0.0 },
     );
-    (ocean_anom, summer_dry, iso)
+    let polar_land = (
+        polar_land_n as f32 / polar_tot_n.max(1) as f32,
+        polar_land_s as f32 / polar_tot_s.max(1) as f32,
+    );
+    (ocean_anom, summer_dry, iso, polar_land)
 }
 
 #[cfg(test)]
@@ -1152,8 +1229,36 @@ mod tests {
             BiomeId::WarmOcean
         );
         assert_eq!(
-            classify_biome(-2.0, -3.0, -1.0, -6.0, 200.0, 1.0, -1.0, 0.0, 0.0, 0.0),
+            classify_biome(-2.0, -5.2, -2.0, -13.0, 200.0, 1.0, -1.0, 0.0, 0.0, 0.0),
             BiomeId::SeaIce
         );
+    }
+
+    #[test]
+    fn open_polar_ocean_warmer_than_polar_continent() {
+        let mut world = TectonicWorld::generate(PlanetConfig::default(), 24);
+        // Make North Polar cap open ocean (+Y > 0.85) and South Polar cap a frozen continent (-Y < -0.85)
+        for face in CubeFace::ALL {
+            for y in 0..world.resolution {
+                let v = (y as f64 + 0.5) / world.resolution as f64 * 2.0 - 1.0;
+                for x in 0..world.resolution {
+                    let u = (x as f64 + 0.5) / world.resolution as f64 * 2.0 - 1.0;
+                    let d = face_uv_to_sphere(face, u, v);
+                    let idx =
+                        face.index() * world.resolution * world.resolution + y * world.resolution + x;
+                    world.heights_km[idx] = if d.y < -0.85 { 1.8 } else { -3.2 };
+                }
+            }
+        }
+        world.recompute_climate();
+        let np = world.sample_climate(DVec3::Y);
+        let sp = world.sample_climate(DVec3::NEG_Y);
+        assert!(
+            np.temp_mean_c > sp.temp_mean_c + 12.0,
+            "open North Polar ocean {} C should be much warmer than South Polar continent {} C",
+            np.temp_mean_c,
+            sp.temp_mean_c
+        );
+        assert_eq!(sp.biome, BiomeId::Glacier);
     }
 }

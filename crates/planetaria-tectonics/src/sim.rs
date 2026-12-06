@@ -459,16 +459,18 @@ impl TectonicWorld {
                     -0.008 + rel_fine * 0.25
                 };
 
-                // Alpine ridge & hill micro-detail ONLY on uneven uplands (plains & beaches stay smooth)
+                // Alpine ridge & hill micro-detail on tectonic collision belts & uplands
                 let stress = epoch.macro_cells[Self::dir_to_cell_index(dir, macro_res)]
                     .stress
                     .max(0.0);
-                if h > 0.22 {
-                    let upland = ((h - 0.22) / 1.8).clamp(0.0, 1.0);
-                    let ridge_d = (ridged_fbm_3d(wdir * 28.0, seed_noise + 1409, 4) as f32 - 0.36)
-                        * 0.42
-                        * upland
-                        * (0.35 + stress * 0.95);
+                let orog_here = Self::catmull_sample_field(&work_orogen, work_res, dir).max(0.0);
+                let oro_weight = (stress + orog_here * 0.95).clamp(0.0, 1.6);
+                if h > 0.16 {
+                    let upland = ((h - 0.16) / 1.4).clamp(0.0, 1.0);
+                    let r_hi = ridged_fbm_3d(wdir * 26.0, seed_noise + 1409, 4) as f32;
+                    let ridge_d = (r_hi * r_hi - 0.22)
+                        * (0.48 + oro_weight * 1.15)
+                        * upland;
                     h = (h + ridge_d).max(0.01);
                 }
                 h
@@ -1074,24 +1076,31 @@ impl TectonicWorld {
             let het = 0.65 + 0.70 * (0.5 + 0.5 * fbm_3d(d * 7.2, seed + 271, 3) as f32);
 
             let r = ridged_fbm_3d(d * 11.0, seed + 313, 4) as f32;
-            let o = orogen[i].clamp(0.0, 1.3);
+            let r2 = r * r;
+            let o = orogen[i].clamp(0.0, 1.8);
             let u = het
-                * (0.015 * basin_n
-                    + 0.048 * hill_n
-                    + 0.085 * old_orogen[i] * (0.4 + r * 0.8)
-                    + 0.145 * arc[i] * (0.5 + r * 0.7)
-                    + 0.240 * o.powf(1.15) * (0.45 + r * 0.85))
+                * (0.009 * basin_n
+                    + 0.028 * hill_n
+                    + 0.105 * old_orogen[i] * (0.4 + r * 0.95)
+                    + 0.175 * arc[i] * (0.5 + r * 0.85)
+                    + 0.320 * o.powf(1.10) * (0.45 + r * 1.05))
                 * relief_scale.clamp(0.45, 1.8);
-            uplift[i] = u.max(0.010);
+            uplift[i] = u.max(0.008);
 
-            let inland = (ck / 900.0).clamp(0.0, 1.0).powf(0.75);
-            let plateau = 0.58
+            let inland = (ck / 1100.0).clamp(0.0, 1.0).powf(0.8);
+            let plateau = 0.28
                 * plateau_n
-                * Self::smoothstep_f32(140.0, 620.0, ck)
-                * (1.0 - (o * 1.4).min(1.0));
-            let volc_cone = (0.95 * arc[i] + 1.65 * hotspot[i].powf(1.4))
+                * Self::smoothstep_f32(180.0, 720.0, ck)
+                * (1.0 - (o * 1.2).min(1.0));
+            let volc_cone = (1.15 * arc[i] + 1.80 * hotspot[i].powf(1.35))
                 * (0.45 + 0.55 * Self::smoothstep_f32(0.0, 65.0, ck));
-            built[i] = 0.004 + 0.14 * inland + plateau + volc_cone;
+            // Direct tectonic cordillera spines ensure convergent stress belts tower above plains
+            let fold_spine = 0.28 + 1.95 * r2;
+            let cordillera = (o * 3.65 * fold_spine
+                + old_orogen[i] * 1.45 * (0.30 + 1.40 * r2)
+                + arc[i] * 1.35 * (0.35 + r))
+                * relief_scale.clamp(0.55, 1.8);
+            built[i] = 0.004 + 0.09 * inland + plateau + volc_cone + cordillera;
 
             let jitter = fbm_3d(d * 24.0, seed + 881, 2) as f32;
             route_h[i] = ((landness[i] - sea_t).max(0.0)
@@ -1155,14 +1164,14 @@ impl TectonicWorld {
             }
         }
 
-        let norm_scale = (max_land_km * 0.85 / max_eq).clamp(0.45, 2.8);
+        let norm_scale = (max_land_km * 0.72 / max_eq).clamp(0.35, 2.2);
         let river_wet = water_target >= 0.15
             && !matches!(
                 archetype,
                 PlanetArchetype::IceWorld | PlanetArchetype::GasGiant
             );
         let major_river_thresh = (n as f32 / 1100.0).max(20.0);
-        let knee = 0.55 * max_land_km;
+        let knee = 0.78 * max_land_km;
 
         for i in 0..n {
             if landness[i] >= sea_t {
@@ -1389,12 +1398,21 @@ impl TectonicWorld {
             );
         let major_river_thresh = (n as f32 / 900.0).max(16.0);
 
+        let knee = 0.78 * max_land_km;
         for i in 0..n {
             if landness[i] >= sea_t {
-                let raw = (h_eq[i] * norm_scale).clamp(0.02, max_land_km);
-                // Mild gamma shaping so coastal plains spread gently while peaks stay sharp
-                let shaped = max_land_km * (raw / max_land_km).powf(0.86);
-                elevations[i] = shaped.max(0.03);
+                let r = ridged_fbm_3d(dirs[i] * 10.5, seed + 313, 4) as f32;
+                let direct_ridge = (orogen[i] * 2.8 * (0.28 + 1.85 * r * r)
+                    + arc[i] * 1.45 * (0.35 + r))
+                    * relief_scale.clamp(0.55, 1.8);
+                let raw = (h_eq[i] * norm_scale * 0.78 + direct_ridge).clamp(0.02, max_land_km * 1.15);
+                let shaped = if raw <= knee {
+                    raw
+                } else {
+                    knee + (max_land_km - knee)
+                        * ((raw - knee) / (max_land_km - knee).max(0.1)).tanh()
+                };
+                elevations[i] = shaped.clamp(0.02, max_land_km);
                 if river_wet && area[i] >= major_river_thresh {
                     let intensity = ((area[i] / (major_river_thresh * 5.0)).sqrt()).clamp(0.28, 0.92);
                     water_flows[i] = intensity;
@@ -1900,7 +1918,8 @@ impl TectonicWorld {
         if cres == 0 || self.climate.cells.len() != 6 * cres * cres {
             return false;
         }
-        let cos_lim = radius_rad.cos();
+        let eff_rad = radius_rad.max(1.05 / cres as f64);
+        let cos_lim = eff_rad.cos();
         let mut changed = false;
         for face in CubeFace::ALL {
             let f_idx = face.index();
@@ -1960,7 +1979,8 @@ impl TectonicWorld {
         if cres == 0 || self.climate.cells.len() != 6 * cres * cres {
             return false;
         }
-        let cos_lim = radius_rad.cos();
+        let eff_rad = radius_rad.max(1.05 / cres as f64);
+        let cos_lim = eff_rad.cos();
         let mut changed = false;
         for face in CubeFace::ALL {
             let f_idx = face.index();
@@ -1972,7 +1992,7 @@ impl TectonicWorld {
                     let dot = dir.dot(center_dir);
                     if dot >= cos_lim {
                         let dist = dot.clamp(-1.0, 1.0).acos();
-                        let w = Self::quintic(1.0 - (dist / radius_rad) as f32);
+                        let w = Self::quintic(1.0 - (dist / eff_rad) as f32);
                         if w <= 0.001 {
                             continue;
                         }
@@ -2009,8 +2029,9 @@ impl TectonicWorld {
         F: FnMut(DVec3, f32, f32) -> f32,
     {
         let mut dirty: DirtyFaceRects = [None; 6];
-        let cos_limit = radius_rad.cos();
         let res = self.resolution;
+        let eff_rad = radius_rad.max(0.85 / res as f64);
+        let cos_limit = eff_rad.cos();
         let stride = res * res;
         let block = (res / 16).max(8);
         let block_margin = (2.2 * block as f64 / res as f64) * 1.15;
@@ -2026,7 +2047,7 @@ impl TectonicWorld {
                     let bx1 = (bx0 + block).min(res);
                     let bu = ((bx0 + bx1) as f64 * 0.5) / res as f64 * 2.0 - 1.0;
 
-                    let cone = radius_rad + block_margin;
+                    let cone = eff_rad + block_margin;
                     if cone < PI {
                         let b_dir = face_uv_to_sphere(face, bu, bv);
                         if b_dir.dot(center_dir) < cone.cos() {
@@ -2042,7 +2063,7 @@ impl TectonicWorld {
                             let dot = dir.dot(center_dir);
                             if dot >= cos_limit {
                                 let dist = dot.clamp(-1.0, 1.0).acos();
-                                let t = 1.0 - (dist / radius_rad) as f32;
+                                let t = 1.0 - (dist / eff_rad) as f32;
                                 let idx = f_idx * stride + y * res + x;
                                 let old_h = self.heights_km[idx];
                                 self.heights_km[idx] = op(dir, t, old_h);
@@ -2137,8 +2158,9 @@ impl TectonicWorld {
         strength_01: f32,
     ) -> DirtyFaceRects {
         let mut dirty: DirtyFaceRects = [None; 6];
-        let cos_limit = radius_rad.cos();
         let res = self.resolution;
+        let eff_rad = radius_rad.max(0.85 / res as f64);
+        let cos_limit = eff_rad.cos();
         let stride = res * res;
         let s = strength_01.clamp(0.1, 0.95);
         let step_rad = 2.0 / res as f64;

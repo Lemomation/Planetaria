@@ -387,7 +387,7 @@ impl TectonicTimeline {
                 }
                 if cnt > 0 {
                     is_bnd[i] = 1;
-                    b_conv[i] = ((conv_sum / cnt as f64) / 1.15).clamp(-1.0, 1.0) as f32;
+                    b_conv[i] = ((conv_sum / cnt as f64) / 0.85).clamp(-1.0, 1.0) as f32;
                     b_other[i] = other_id;
                     boundaries[i] = kind;
                 }
@@ -416,13 +416,13 @@ impl TectonicTimeline {
                 let oth_c = plates[oth as usize].crust_type == CrustType::Continental;
 
                 if active_tectonics {
-                    if c > 0.05 {
-                        let c_s = (c * 1.15).min(1.0);
+                    if c > 0.04 {
+                        let c_s = (c * 1.35).min(1.25);
                         if own_c && oth_c {
-                            inst_orogen[i] = (1.45 * c_s * gauss(d, 410.0)).min(1.0);
+                            inst_orogen[i] = (1.75 * c_s * gauss(d, 430.0)).min(1.35);
                         } else if own_c {
                             // Ocean-continent subduction: Andean belt pushed inland
-                            inst_orogen[i] = (1.45 * c_s * gauss(d - 200.0, 225.0)).min(1.0);
+                            inst_orogen[i] = (1.70 * c_s * gauss(d - 200.0, 235.0)).min(1.30);
                         } else if oth_c {
                             inst_trench[i] = c_s * gauss(d - 50.0, 55.0);
                         } else if own > oth {
@@ -430,7 +430,7 @@ impl TectonicTimeline {
                         } else {
                             inst_trench[i] = c_s * gauss(d - 42.0, 45.0);
                         }
-                        inst_stress[i] = c_s * gauss(d, 260.0);
+                        inst_stress[i] = c_s.min(1.0) * gauss(d, 260.0);
                     } else if c < -0.05 {
                         let e = (-c * 1.15).min(1.0);
                         if !own_c {
@@ -452,8 +452,8 @@ impl TectonicTimeline {
             for i in 0..total {
                 acc_stress[i] = (acc_stress[i] * 0.65 + inst_stress[i] * 0.55).clamp(-1.0, 1.0);
                 peak_stress = peak_stress.max(acc_stress[i].abs());
-                acc_orogen[i] = (acc_orogen[i] * 0.85 + inst_orogen[i] * 0.35).clamp(0.0, 1.6);
-                acc_arc[i] = (acc_arc[i] * 0.78 + inst_arc[i] * 0.40).clamp(0.0, 1.2);
+                acc_orogen[i] = (acc_orogen[i] * 0.93 + inst_orogen[i] * 0.45).clamp(0.0, 1.85);
+                acc_arc[i] = (acc_arc[i] * 0.82 + inst_arc[i] * 0.45).clamp(0.0, 1.3);
             }
 
             // Old worn-down paleo-orogens inside continental crust
@@ -555,11 +555,12 @@ impl TectonicTimeline {
                         .min(-0.5)
                 } else if preview_land[i] >= sea_t {
                     land_count += 1;
-                    let plain = (preview_land[i] - sea_t).powf(0.85) * 1.35;
-                    let ridge = (acc_orogen[i] * (1.2 + ridge_noise[i] * 2.4)
-                        + old_orogen[i] * 0.55
-                        + acc_arc[i] * 1.1
-                        + hotspot[i] * 1.4)
+                    let plain = (preview_land[i] - sea_t).powf(0.85) * 0.65;
+                    let rn2 = ridge_noise[i] * ridge_noise[i];
+                    let ridge = (acc_orogen[i] * (1.45 + rn2 * 3.4)
+                        + old_orogen[i] * (0.70 + rn2 * 1.55)
+                        + acc_arc[i] * 1.45
+                        + hotspot[i] * 1.65)
                         * relief_scale;
                     (0.02 + plain + ridge).clamp(0.02, 9.5)
                 } else {

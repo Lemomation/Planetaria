@@ -1,4 +1,5 @@
 use crate::timeline::{DriftEpoch, TectonicTimeline};
+use crate::climate::{classify_biome, BiomeId, ClimateCell, ClimateEngine, ClimateField};
 use crate::noise::{fbm_3d, fbm_3d_gain, ridged_fbm_3d};
 use glam::{DMat3, DVec3};
 use planetaria_core::{
@@ -146,6 +147,7 @@ pub struct WorldSnapshot {
     pub local_sectors: HashMap<TileId, LocalSector>,
     pub rivers: Vec<RiverPath>,
     pub lakes: Vec<LakeBasin>,
+    pub climate: ClimateField,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,6 +170,7 @@ pub struct TectonicWorld {
     pub rivers: Vec<RiverPath>,
     #[serde(default)]
     pub lakes: Vec<LakeBasin>,
+    pub climate: ClimateField,
 }
 
 impl TectonicWorld {
@@ -205,6 +208,7 @@ impl TectonicWorld {
                     Self::catmull_sample_field(&epoch.heights_km, macro_res, dir)
                 })
                 .collect();
+            let archetype = config.archetype;
             on_progress(1.0, "High-resolution fluid globe ready.");
             return Self {
                 config,
@@ -218,6 +222,7 @@ impl TectonicWorld {
                 local_sectors: HashMap::new(),
                 rivers: Vec::new(),
                 lakes: Vec::new(),
+                climate: ClimateField::empty(macro_res, archetype),
             };
         }
 
@@ -505,6 +510,7 @@ impl TectonicWorld {
             }
         }
 
+        let archetype = config.archetype;
         let mut world = Self {
             config,
             differentiation,
@@ -517,6 +523,7 @@ impl TectonicWorld {
             local_sectors: HashMap::new(),
             rivers: Vec::new(),
             lakes: Vec::new(),
+            climate: ClimateField::empty(macro_res, archetype),
         };
 
         if !pure_ocean
@@ -526,9 +533,12 @@ impl TectonicWorld {
                 PlanetArchetype::IceWorld | PlanetArchetype::GasGiant
             )
         {
-            on_progress(0.88, "Routing A* Bezier river networks...");
+            on_progress(0.84, "Routing A* Bezier river networks...");
             world.seed_natural_rivers(14);
         }
+
+        on_progress(0.93, "Simulating Budyko-Sellers climate, ocean gyres & biomes...");
+        world.recompute_climate();
 
         on_progress(1.0, "High-resolution planet ready.");
         world
@@ -876,6 +886,7 @@ impl TectonicWorld {
             })
             .collect();
 
+        let archetype = config.archetype;
         let heights_km: Vec<f32> = cells.iter().map(|c| c.elevation_km).collect();
         let mut world = Self {
             config,
@@ -889,6 +900,7 @@ impl TectonicWorld {
             local_sectors: HashMap::new(),
             rivers: Vec::new(),
             lakes: Vec::new(),
+            climate: ClimateField::empty(resolution, archetype),
         };
 
         // Add subtle topographically-bounded mountain rivers & lakes on wet worlds.
@@ -899,9 +911,12 @@ impl TectonicWorld {
                 PlanetArchetype::IceWorld | PlanetArchetype::GasGiant
             )
         {
-            on_progress(0.93, "Carving highland tributaries & topographic lakes...");
+            on_progress(0.90, "Carving highland tributaries & topographic lakes...");
             world.seed_natural_rivers(12);
         }
+
+        on_progress(0.95, "Simulating planetary climate, ocean currents & biomes...");
+        world.recompute_climate();
 
         on_progress(1.0, "Planetary formation complete.");
         world
@@ -1520,6 +1535,7 @@ impl TectonicWorld {
             color: [215, 175, 120],
             weight: 1.0,
         };
+        let archetype = config.archetype;
         let heights_km: Vec<f32> = cells.iter().map(|c| c.elevation_km).collect();
         Self {
             config,
@@ -1533,6 +1549,7 @@ impl TectonicWorld {
             local_sectors: HashMap::new(),
             rivers: Vec::new(),
             lakes: Vec::new(),
+            climate: ClimateField::empty(resolution, archetype),
         }
     }
 
@@ -1841,6 +1858,7 @@ impl TectonicWorld {
             local_sectors: self.local_sectors.clone(),
             rivers: self.rivers.clone(),
             lakes: self.lakes.clone(),
+            climate: self.climate.clone(),
         }
     }
 
@@ -1856,7 +1874,122 @@ impl TectonicWorld {
             self.local_sectors = snap.local_sectors;
             self.rivers = snap.rivers;
             self.lakes = snap.lakes;
+            self.climate = snap.climate;
         }
+    }
+
+    /// Recomputes physical climate, ocean currents, moisture advection & biomes from current terrain + ClimateParams.
+    pub fn recompute_climate(&mut self) {
+        self.climate = ClimateEngine::simulate(self, &self.climate.params, Some(&self.climate.cells));
+    }
+
+    /// Samples physical climate & biome at a spherical direction.
+    pub fn sample_climate(&self, dir: DVec3) -> &ClimateCell {
+        let idx = Self::dir_to_cell_index(dir, self.climate.res.max(1));
+        &self.climate.cells[idx.min(self.climate.cells.len().saturating_sub(1))]
+    }
+
+    /// Paints a user biome override (or clears override with `None` to restore physical biome).
+    pub fn paint_biome(
+        &mut self,
+        center_dir: DVec3,
+        radius_rad: f64,
+        biome: Option<BiomeId>,
+    ) -> bool {
+        let cres = self.climate.res;
+        if cres == 0 || self.climate.cells.len() != 6 * cres * cres {
+            return false;
+        }
+        let cos_lim = radius_rad.cos();
+        let mut changed = false;
+        for face in CubeFace::ALL {
+            let f_idx = face.index();
+            for y in 0..cres {
+                let v = (y as f64 + 0.5) / cres as f64 * 2.0 - 1.0;
+                for x in 0..cres {
+                    let u = (x as f64 + 0.5) / cres as f64 * 2.0 - 1.0;
+                    let dir = face_uv_to_sphere(face, u, v);
+                    if dir.dot(center_dir) >= cos_lim {
+                        let idx = f_idx * cres * cres + y * cres + x;
+                        let elev = self.sample_elev(dir);
+                        let is_sea = elev <= 0.0;
+                        let c = &mut self.climate.cells[idx];
+                        match biome {
+                            Some(b) if b.is_ocean() == is_sea => {
+                                if c.biome_override != Some(b) || c.biome != b {
+                                    c.biome_override = Some(b);
+                                    c.biome = b;
+                                    changed = true;
+                                }
+                            }
+                            None => {
+                                if c.biome_override.is_some() {
+                                    c.biome_override = None;
+                                    c.biome = classify_biome(
+                                        elev,
+                                        c.temp_mean_c,
+                                        c.temp_warm_c,
+                                        c.temp_cold_c,
+                                        c.precip_mm,
+                                        c.aridity_index,
+                                        c.ocean_current_c,
+                                        0.0,
+                                        0.02,
+                                        self.cells.get(idx).map(|t| t.water_flow).unwrap_or(0.0),
+                                    );
+                                    changed = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Paints local temperature & precipitation modifications smoothly across the globe.
+    pub fn paint_climate_brush(
+        &mut self,
+        center_dir: DVec3,
+        radius_rad: f64,
+        temp_delta_c: f32,
+        precip_delta: f32,
+    ) -> bool {
+        let cres = self.climate.res;
+        if cres == 0 || self.climate.cells.len() != 6 * cres * cres {
+            return false;
+        }
+        let cos_lim = radius_rad.cos();
+        let mut changed = false;
+        for face in CubeFace::ALL {
+            let f_idx = face.index();
+            for y in 0..cres {
+                let v = (y as f64 + 0.5) / cres as f64 * 2.0 - 1.0;
+                for x in 0..cres {
+                    let u = (x as f64 + 0.5) / cres as f64 * 2.0 - 1.0;
+                    let dir = face_uv_to_sphere(face, u, v);
+                    let dot = dir.dot(center_dir);
+                    if dot >= cos_lim {
+                        let dist = dot.clamp(-1.0, 1.0).acos();
+                        let w = Self::quintic(1.0 - (dist / radius_rad) as f32);
+                        if w <= 0.001 {
+                            continue;
+                        }
+                        let idx = f_idx * cres * cres + y * cres + x;
+                        let c = &mut self.climate.cells[idx];
+                        c.temp_offset_c = (c.temp_offset_c + temp_delta_c * w).clamp(-35.0, 35.0);
+                        c.precip_scale = (c.precip_scale + precip_delta * w).clamp(0.15, 3.5);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.recompute_climate();
+        }
+        changed
     }
 
     #[inline]

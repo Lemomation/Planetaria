@@ -1,12 +1,55 @@
-use crate::{TectonicTimeline, TectonicWorld};
+use crate::sim::{LakeBasin, LocalSector, RiverPath, TectonicCell, TectonicPlate};
+use crate::{ClimateField, TectonicTimeline, TectonicWorld};
 use directories::ProjectDirs;
-use planetaria_core::{PlanetArchetype, PlanetConfig};
+use planetaria_core::{DifferentiationProfile, PlanetArchetype, PlanetConfig, TileId};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PLANET_MAGIC_V2: &[u8; 8] = b"PLNT\x02\x00\x00\x00";
+const PLANET_MAGIC_V3: &[u8; 8] = b"PLNT\x03\x00\x00\x00";
+
+#[derive(Deserialize)]
+struct LegacyTectonicWorldV2 {
+    config: PlanetConfig,
+    differentiation: DifferentiationProfile,
+    resolution: usize,
+    heights_km: Vec<f32>,
+    macro_res: usize,
+    cells: Vec<TectonicCell>,
+    plates: Vec<TectonicPlate>,
+    sea_level_offset_km: f32,
+    #[serde(default)]
+    local_sectors: HashMap<TileId, LocalSector>,
+    #[serde(default)]
+    rivers: Vec<RiverPath>,
+    #[serde(default)]
+    lakes: Vec<LakeBasin>,
+}
+
+impl LegacyTectonicWorldV2 {
+    fn into_v3(self) -> TectonicWorld {
+        let archetype = self.config.archetype;
+        let mut world = TectonicWorld {
+            config: self.config,
+            differentiation: self.differentiation,
+            resolution: self.resolution,
+            heights_km: self.heights_km,
+            macro_res: self.macro_res,
+            cells: self.cells,
+            plates: self.plates,
+            sea_level_offset_km: self.sea_level_offset_km,
+            local_sectors: self.local_sectors,
+            rivers: self.rivers,
+            lakes: self.lakes,
+            climate: ClimateField::empty(self.macro_res, archetype),
+        };
+        world.recompute_climate();
+        world
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum LoadWorldError {
@@ -85,8 +128,8 @@ pub fn save_world(existing_id: Option<&str>, world: &TectonicWorld) -> Result<Wo
     let meta_path = dir.join(format!("{id}.meta.json"));
 
     let payload = bincode::serialize(world).map_err(|e| format!("Serialize error: {e}"))?;
-    let mut encoded = Vec::with_capacity(PLANET_MAGIC_V2.len() + payload.len());
-    encoded.extend_from_slice(PLANET_MAGIC_V2);
+    let mut encoded = Vec::with_capacity(PLANET_MAGIC_V3.len() + payload.len());
+    encoded.extend_from_slice(PLANET_MAGIC_V3);
     encoded.extend_from_slice(&payload);
     fs::write(&data_path, &encoded).map_err(|e| format!("Write error: {e}"))?;
 
@@ -145,9 +188,15 @@ pub fn load_world_checked(id: &str) -> Result<TectonicWorld, LoadWorldError> {
         .and_then(|s| serde_json::from_str::<WorldSummary>(&s).ok())
         .map(Box::new);
 
-    if bytes.starts_with(PLANET_MAGIC_V2) {
-        return bincode::deserialize(&bytes[PLANET_MAGIC_V2.len()..])
+    if bytes.starts_with(PLANET_MAGIC_V3) {
+        return bincode::deserialize(&bytes[PLANET_MAGIC_V3.len()..])
             .map_err(|e| LoadWorldError::Io(format!("Corrupted save header: {e}")));
+    }
+
+    if bytes.starts_with(PLANET_MAGIC_V2) {
+        return bincode::deserialize::<LegacyTectonicWorldV2>(&bytes[PLANET_MAGIC_V2.len()..])
+            .map(LegacyTectonicWorldV2::into_v3)
+            .map_err(|e| LoadWorldError::Io(format!("Corrupted v2 save header: {e}")));
     }
 
     // Fallback: older pre-v0.10.0 raw bincode format (schema changed across v0.2..v0.9).

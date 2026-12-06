@@ -12,9 +12,9 @@ use planetaria_core::{
 };
 use planetaria_tectonics::{
     delete_world, format_bytes, lat_lon_to_sphere, list_worlds, load_world_checked, save_world,
-    sector_lat_lon_bounds, upgrade_legacy_world, worlds_dir, DirtyFaceRects, LoadWorldError,
-    TectonicTimeline, TectonicWorld, WorldSnapshot, WorldSummary, LOCAL_SECTOR_LOD,
-    LOCAL_SECTOR_RES,
+    sector_lat_lon_bounds, upgrade_legacy_world, worlds_dir, BiomeId, DirtyFaceRects,
+    LoadWorldError, TectonicTimeline, TectonicWorld, WorldSnapshot, WorldSummary,
+    LOCAL_SECTOR_LOD, LOCAL_SECTOR_RES,
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -55,11 +55,13 @@ enum EditorTool {
     Flatten,
     River,
     RefineSector,
+    PaintBiome,
+    PaintClimate,
     Measure,
 }
 
 impl EditorTool {
-    const ALL: [EditorTool; 9] = [
+    const ALL: [EditorTool; 11] = [
         EditorTool::Orbit,
         EditorTool::Raise,
         EditorTool::Lower,
@@ -68,6 +70,8 @@ impl EditorTool {
         EditorTool::Flatten,
         EditorTool::River,
         EditorTool::RefineSector,
+        EditorTool::PaintBiome,
+        EditorTool::PaintClimate,
         EditorTool::Measure,
     ];
 
@@ -81,6 +85,8 @@ impl EditorTool {
             EditorTool::Flatten => "Flatten (F)",
             EditorTool::River => "River (W)",
             EditorTool::RefineSector => "Refine Tile (D)",
+            EditorTool::PaintBiome => "Biome (B)",
+            EditorTool::PaintClimate => "Climate (C)",
             EditorTool::Measure => "Measure (U)",
         }
     }
@@ -95,6 +101,8 @@ impl EditorTool {
             EditorTool::Flatten => "Flatten Terrain",
             EditorTool::River => "River & Basin Lake",
             EditorTool::RefineSector => "Refine Region Tile",
+            EditorTool::PaintBiome => "Paint Biome",
+            EditorTool::PaintClimate => "Paint Local Climate",
             EditorTool::Measure => "Measure Distance",
         }
     }
@@ -107,6 +115,8 @@ impl EditorTool {
                 | EditorTool::MountainRange
                 | EditorTool::Smooth
                 | EditorTool::Flatten
+                | EditorTool::PaintBiome
+                | EditorTool::PaintClimate
         )
     }
 }
@@ -224,6 +234,29 @@ fn draw_tool_icon(painter: &egui::Painter, rect: egui::Rect, tool: EditorTool, c
             painter.line_segment([egui::pos2(c.x, sq.top()), egui::pos2(c.x, sq.bottom())], stroke);
             painter.line_segment([egui::pos2(sq.left(), c.y), egui::pos2(sq.right(), c.y)], stroke);
         }
+        EditorTool::PaintBiome => {
+            let leaf = vec![
+                egui::pos2(c.x, c.y - r * 0.9),
+                egui::pos2(c.x + r * 0.75, c.y - r * 0.1),
+                egui::pos2(c.x, c.y + r * 0.75),
+                egui::pos2(c.x - r * 0.75, c.y - r * 0.1),
+            ];
+            painter.add(egui::Shape::closed_line(
+                leaf,
+                egui::Stroke::new(1.7_f32, egui::Color32::from_rgb(143, 209, 79)),
+            ));
+            painter.line_segment(
+                [egui::pos2(c.x, c.y - r * 0.6), egui::pos2(c.x, c.y + r * 0.95)],
+                stroke,
+            );
+        }
+        EditorTool::PaintClimate => {
+            painter.circle_stroke(egui::pos2(c.x, c.y + r * 0.45), r * 0.42, stroke);
+            painter.line_segment(
+                [egui::pos2(c.x, c.y - r * 0.9), egui::pos2(c.x, c.y + r * 0.45)],
+                egui::Stroke::new(2.2_f32, GOLD_ACCENT),
+            );
+        }
         EditorTool::Measure => {
             let p1 = egui::pos2(c.x - r * 0.85, c.y + r * 0.65);
             let p2 = egui::pos2(c.x + r * 0.85, c.y - r * 0.65);
@@ -254,6 +287,7 @@ struct ActivePlanet {
     world: Arc<TectonicWorld>,
     dirty: bool,
     needs_full_upload: bool,
+    needs_climate_upload: bool,
     needs_river_upload: bool,
     needs_sector_upload: bool,
     pending_dirty_rects: Option<DirtyFaceRects>,
@@ -292,6 +326,10 @@ struct PlanetariaApp {
     brush_strength: f32,
     brush_falloff: f32,
     raise_out_of_sea: bool,
+    paint_biome_choice: Option<BiomeId>,
+    paint_climate_temp_delta: f32,
+    paint_climate_precip_delta: f32,
+    auto_recompute_climate: bool,
     prev_brush_dir: Option<DVec3>,
     brush_trail: VecDeque<(DVec3, f64)>,
     yaw: f32,
@@ -299,7 +337,7 @@ struct PlanetariaApp {
     /// Zoom control in `0.02..=5.0`. Physical camera stays >= 1.045; values < 0.18 narrow optical FOV!
     zoom_level: f32,
     auto_rotate: bool,
-    hover_info: Option<(f64, f64, f32, String)>,
+    hover_info: Option<(f64, f64, f32, String, f32, f32)>,
     measure_a: Option<DVec3>,
     measure_b: Option<DVec3>,
     stars: Vec<(Vec3, f32, u8)>,
@@ -361,6 +399,10 @@ impl PlanetariaApp {
             brush_strength: 0.55,
             brush_falloff: 1.5,
             raise_out_of_sea: false,
+            paint_biome_choice: Some(BiomeId::TropicalRainforest),
+            paint_climate_temp_delta: 4.0,
+            paint_climate_precip_delta: 0.25,
+            auto_recompute_climate: true,
             prev_brush_dir: None,
             brush_trail: VecDeque::new(),
             yaw: 0.5,
@@ -444,6 +486,7 @@ impl PlanetariaApp {
             world: world_arc,
             dirty: false,
             needs_full_upload: true,
+            needs_climate_upload: true,
             needs_river_upload: true,
             needs_sector_upload: true,
             pending_dirty_rects: None,
@@ -489,6 +532,7 @@ impl PlanetariaApp {
                 w.restore(prev);
                 active.dirty = true;
                 active.needs_full_upload = true;
+                active.needs_climate_upload = true;
                 active.needs_river_upload = true;
                 active.needs_sector_upload = true;
             }
@@ -503,6 +547,7 @@ impl PlanetariaApp {
                 w.restore(next);
                 active.dirty = true;
                 active.needs_full_upload = true;
+                active.needs_climate_upload = true;
                 active.needs_river_upload = true;
                 active.needs_sector_upload = true;
             }
@@ -1985,6 +2030,10 @@ impl PlanetariaApp {
                     self.tool = EditorTool::River;
                 } else if i.key_pressed(egui::Key::D) {
                     self.tool = EditorTool::RefineSector;
+                } else if i.key_pressed(egui::Key::B) {
+                    self.tool = EditorTool::PaintBiome;
+                } else if i.key_pressed(egui::Key::C) {
+                    self.tool = EditorTool::PaintClimate;
                 } else if i.key_pressed(egui::Key::U) {
                     self.tool = EditorTool::Measure;
                 } else if i.key_pressed(egui::Key::G) {
@@ -2126,7 +2175,7 @@ impl PlanetariaApp {
                             ui,
                             self.view_mode.label(),
                             true,
-                            "Switch Layer View (Terrain / Plates / Stress)",
+                            "Switch Layer View (Terrain / Temp / Precip / Currents / Plates / Stress)",
                         )
                         .clicked()
                         {
@@ -2210,151 +2259,255 @@ impl PlanetariaApp {
                 }
             });
 
-        // RIGHT BAR: Inspector Menu (Tool Options + Telemetry + Notes)
+        // RIGHT BAR: Inspector Menu (Tool Options + Climate Controls + Telemetry + Notes)
         if self.inspector_open {
             egui::SidePanel::right("explorer_inspector_panel")
-                .exact_width(270.0)
+                .exact_width(278.0)
                 .frame(egui::Frame::none().fill(BG_PANEL).inner_margin(12.0))
                 .show(ctx, |ui| {
-                    ui.label(
-                        egui::RichText::new("INSPECTOR")
-                            .size(11.0)
-                            .color(TEXT_MUTED),
-                    );
-                    ui.add_space(4.0);
-                    ui.heading(
-                        egui::RichText::new(self.tool.full_title())
-                            .size(17.0)
-                            .color(TEAL_BORDER),
-                    );
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-
-                    if self.tool.is_brush() {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.label(
-                            egui::RichText::new("TOOL OPTIONS")
-                                .size(11.0)
-                                .color(TEXT_MUTED),
-                        );
-                        ui.add_space(6.0);
-
-                        if self.tool == EditorTool::Raise {
-                            ui.checkbox(&mut self.raise_out_of_sea, "Raise out of sea")
-                                .on_hover_text(
-                                    "Lifts submerged seafloor strictly to a flat coastal plain (+0.25 km) above sea level.",
-                                );
-                            ui.add_space(6.0);
-                        }
-
-                        ui.add(
-                            egui::Slider::new(&mut self.brush_radius_deg, 0.15..=20.0)
-                                .logarithmic(true)
-                                .text("Radius (deg)"),
-                        );
-
-                        if !(self.tool == EditorTool::Raise && self.raise_out_of_sea) {
-                            ui.add(
-                                egui::Slider::new(&mut self.brush_strength, 0.1..=2.0)
-                                    .text("Strength"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut self.brush_falloff, 0.6..=2.5)
-                                    .text("Falloff"),
-                            );
-                        }
-                    } else if self.tool == EditorTool::Orbit {
-                        ui.label(
-                            egui::RichText::new(
-                                "Left-drag or Right-drag to orbit. Scroll wheel zooms smoothly into LOD 0..10.",
-                            )
-                            .size(12.5)
-                            .color(TEXT_MUTED),
-                        );
-                    } else if self.tool == EditorTool::River {
-                        ui.label(
-                            egui::RichText::new(
-                                "Click high terrain to place a spring. Water flows downhill to the sea or fills a topographic lake.",
-                            )
-                            .size(12.5)
-                            .color(TEXT_MUTED),
-                        );
-                    } else if self.tool == EditorTool::RefineSector {
-                        ui.label(
-                            egui::RichText::new(
-                                format!(
-                                    "Click any square region tile on the globe to synthesize {}x{} coastal bays, gullies & alpine ridges inside that tile.",
-                                    LOCAL_SECTOR_RES, LOCAL_SECTOR_RES
-                                ),
-                            )
-                            .size(12.5)
-                            .color(TEXT_MUTED),
-                        );
-                    } else if self.tool == EditorTool::Measure {
-                        ui.label(
-                            egui::RichText::new(
-                                "Left-click two points on the globe. Right-click, press Esc, or click X on the globe pill to clear.",
-                            )
-                            .size(12.5)
-                            .color(TEXT_MUTED),
-                        );
-                    }
-
-                    ui.add_space(14.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-
-                    if let Some(active) = &mut self.active {
-                        let d = &active.world.differentiation;
-                        ui.label(
-                            egui::RichText::new("PLANET TELEMETRY")
+                            egui::RichText::new("INSPECTOR")
                                 .size(11.0)
                                 .color(TEXT_MUTED),
                         );
                         ui.add_space(4.0);
-                        ui.label(format!("Archetype: {}", active.world.config.archetype.label()));
-                        ui.label(format!("Radius: {:.0} km", active.world.config.radius_km));
-                        ui.label(format!("Gravity: {:.2} m/s^2", d.surface_gravity_ms2));
-                        ui.label(format!("Density: {:.2} g/cm^3", d.mean_density_g_cm3));
-                        ui.label(format!("Regime: {}", d.tectonic_regime.label()));
-                        ui.label(format!("Plates: {}", active.world.plates.len()));
-                        ui.label(format!(
-                            "Refined Sectors: {}",
-                            active
-                                .world
-                                .local_sectors
-                                .keys()
-                                .filter(|s| s.lod == LOCAL_SECTOR_LOD)
-                                .count()
-                        ));
+                        ui.heading(
+                            egui::RichText::new(self.tool.full_title())
+                                .size(17.0)
+                                .color(TEAL_BORDER),
+                        );
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+
+                        if self.tool.is_brush() {
+                            ui.label(
+                                egui::RichText::new("TOOL OPTIONS")
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.add_space(6.0);
+
+                            if self.tool == EditorTool::Raise {
+                                ui.checkbox(&mut self.raise_out_of_sea, "Raise out of sea")
+                                    .on_hover_text(
+                                        "Lifts submerged seafloor strictly to a flat coastal plain (+0.25 km) above sea level.",
+                                    );
+                                ui.add_space(6.0);
+                            }
+
+                            ui.add(
+                                egui::Slider::new(&mut self.brush_radius_deg, 0.15..=20.0)
+                                    .logarithmic(true)
+                                    .text("Radius (deg)"),
+                            );
+
+                            if self.tool == EditorTool::PaintBiome {
+                                ui.add_space(6.0);
+                                let selected_text = match self.paint_biome_choice {
+                                    Some(b) => b.label(),
+                                    None => "Auto (Restore Physical Biome)",
+                                };
+                                egui::ComboBox::from_label("Biome")
+                                    .selected_text(selected_text)
+                                    .width(235.0)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.paint_biome_choice,
+                                            None,
+                                            "Auto (Restore Physical Biome)",
+                                        );
+                                        ui.separator();
+                                        for &b in &BiomeId::ALL {
+                                            let [r, g, bl] = b.color_srgb();
+                                            let swatch = egui::Color32::from_rgb(r, g, bl);
+                                            ui.horizontal(|ui| {
+                                                let (sr, _) = ui.allocate_exact_size(
+                                                    egui::vec2(12.0, 12.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui.painter().rect_filled(sr, 2.0, swatch);
+                                                ui.selectable_value(
+                                                    &mut self.paint_biome_choice,
+                                                    Some(b),
+                                                    b.label(),
+                                                );
+                                            });
+                                        }
+                                    });
+                            } else if self.tool == EditorTool::PaintClimate {
+                                ui.add_space(6.0);
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.paint_climate_temp_delta,
+                                        -15.0..=15.0,
+                                    )
+                                    .text("Temp Shift (C)"),
+                                );
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.paint_climate_precip_delta,
+                                        -0.6..=0.8,
+                                    )
+                                    .text("Moisture Shift"),
+                                );
+                            } else if !(self.tool == EditorTool::Raise && self.raise_out_of_sea) {
+                                ui.add(
+                                    egui::Slider::new(&mut self.brush_strength, 0.1..=2.0)
+                                        .text("Strength"),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut self.brush_falloff, 0.6..=2.5)
+                                        .text("Falloff"),
+                                );
+                            }
+                        } else if self.tool == EditorTool::Orbit {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Left-drag or Right-drag to orbit. Scroll wheel zooms smoothly into LOD 0..10.",
+                                )
+                                .size(12.5)
+                                .color(TEXT_MUTED),
+                            );
+                        } else if self.tool == EditorTool::River {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Click high terrain to place a spring. Water flows downhill to the sea or fills a topographic lake.",
+                                )
+                                .size(12.5)
+                                .color(TEXT_MUTED),
+                            );
+                        } else if self.tool == EditorTool::RefineSector {
+                            ui.label(
+                                egui::RichText::new(
+                                    format!(
+                                        "Click any square region tile on the globe to synthesize {}x{} coastal bays, gullies & alpine ridges inside that tile.",
+                                        LOCAL_SECTOR_RES, LOCAL_SECTOR_RES
+                                    ),
+                                )
+                                .size(12.5)
+                                .color(TEXT_MUTED),
+                            );
+                        } else if self.tool == EditorTool::Measure {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Left-click two points on the globe. Right-click, press Esc, or click X on the globe pill to clear.",
+                                )
+                                .size(12.5)
+                                .color(TEXT_MUTED),
+                            );
+                        }
 
                         ui.add_space(12.0);
                         ui.separator();
                         ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new("WORLD NOTES")
-                                .size(11.0)
-                                .color(TEXT_MUTED),
-                        );
-                        ui.add_space(4.0);
-                        let w_mut = Arc::make_mut(&mut active.world);
-                        if ui
-                            .add(
-                                egui::TextEdit::multiline(&mut w_mut.config.notes)
-                                    .hint_text("Notes...")
-                                    .desired_rows(5)
-                                    .desired_width(f32::INFINITY),
-                            )
-                            .changed()
-                        {
-                            active.dirty = true;
-                        }
-                    }
 
-                    if let Some(toast) = &self.status_toast {
-                        ui.add_space(10.0);
-                        ui.label(egui::RichText::new(toast).size(12.0).color(TEAL_BORDER));
-                    }
+                        if let Some(active) = &mut self.active {
+                            ui.label(
+                                egui::RichText::new("PLANETARY CLIMATE")
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.add_space(4.0);
+                            let cp = &active.world.climate.params;
+                            ui.label(format!("Mean Temp: {:.1} C", cp.mean_global_temp_c));
+                            ui.label(format!("Tectonic CO2: {:.0} ppm", cp.tectonic_co2_ppm));
+                            ui.label(format!("Hadley Edge: +/-{:.1} deg", cp.hadley_edge_deg));
+                            ui.add_space(4.0);
+
+                            let mut tilt = cp.axial_tilt_deg;
+                            let mut solar = cp.solar_flux_rel;
+                            let mut gh = cp.greenhouse_rel;
+                            let mut moist = cp.moisture_scale;
+                            let mut params_changed = false;
+
+                            params_changed |= ui
+                                .add(egui::Slider::new(&mut tilt, 0.0..=45.0).text("Axial Tilt"))
+                                .changed();
+                            params_changed |= ui
+                                .add(egui::Slider::new(&mut solar, 0.5..=1.6).text("Solar Flux"))
+                                .changed();
+                            params_changed |= ui
+                                .add(egui::Slider::new(&mut gh, 0.4..=2.2).text("Greenhouse"))
+                                .changed();
+                            params_changed |= ui
+                                .add(egui::Slider::new(&mut moist, 0.2..=2.0).text("Moisture"))
+                                .changed();
+
+                            ui.checkbox(
+                                &mut self.auto_recompute_climate,
+                                "Auto-update climate on sculpt",
+                            );
+                            let recompute_clicked =
+                                ui.button("Recalculate Climate from Terrain").clicked();
+
+                            if params_changed || recompute_clicked {
+                                let w_mut = Arc::make_mut(&mut active.world);
+                                w_mut.climate.params.axial_tilt_deg = tilt;
+                                w_mut.climate.params.solar_flux_rel = solar;
+                                w_mut.climate.params.greenhouse_rel = gh;
+                                w_mut.climate.params.moisture_scale = moist;
+                                w_mut.recompute_climate();
+                                active.needs_climate_upload = true;
+                                active.dirty = true;
+                            }
+
+                            ui.add_space(12.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+
+                            let d = &active.world.differentiation;
+                            ui.label(
+                                egui::RichText::new("PLANET TELEMETRY")
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(format!("Archetype: {}", active.world.config.archetype.label()));
+                            ui.label(format!("Radius: {:.0} km", active.world.config.radius_km));
+                            ui.label(format!("Gravity: {:.2} m/s^2", d.surface_gravity_ms2));
+                            ui.label(format!("Density: {:.2} g/cm^3", d.mean_density_g_cm3));
+                            ui.label(format!("Regime: {}", d.tectonic_regime.label()));
+                            ui.label(format!("Plates: {}", active.world.plates.len()));
+                            ui.label(format!(
+                                "Refined Sectors: {}",
+                                active
+                                    .world
+                                    .local_sectors
+                                    .keys()
+                                    .filter(|s| s.lod == LOCAL_SECTOR_LOD)
+                                    .count()
+                            ));
+
+                            ui.add_space(12.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new("WORLD NOTES")
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.add_space(4.0);
+                            let w_mut = Arc::make_mut(&mut active.world);
+                            if ui
+                                .add(
+                                    egui::TextEdit::multiline(&mut w_mut.config.notes)
+                                        .hint_text("Notes...")
+                                        .desired_rows(4)
+                                        .desired_width(f32::INFINITY),
+                                )
+                                .changed()
+                            {
+                                active.dirty = true;
+                            }
+                        }
+
+                        if let Some(toast) = &self.status_toast {
+                            ui.add_space(10.0);
+                            ui.label(egui::RichText::new(toast).size(12.0).color(TEAL_BORDER));
+                        }
+                    });
                 });
         }
 
@@ -2426,8 +2579,15 @@ impl PlanetariaApp {
                 if let (Some(dir), Some(active)) = (pointer_dir, &self.active) {
                     let (lat, lon) = dir_to_lat_lon(dir);
                     let (elev, _, _) = active.world.sample_bicubic_or_smooth(dir);
-                    let crust = format!("{:?}", active.world.sample(dir).crust_type);
-                    self.hover_info = Some((lat, lon, elev, crust));
+                    let cc = active.world.sample_climate(dir);
+                    self.hover_info = Some((
+                        lat,
+                        lon,
+                        elev,
+                        cc.biome.label().to_string(),
+                        cc.temp_mean_c,
+                        cc.precip_mm,
+                    ));
                 } else {
                     self.hover_info = None;
                 }
@@ -2461,56 +2621,82 @@ impl PlanetariaApp {
                                 self.brush_trail.push_back((hit, now_sec));
                                 let rad = (self.brush_radius_deg as f64).to_radians();
                                 let w = Arc::make_mut(&mut active.world);
-                                let step_dirty = match self.tool {
-                                    EditorTool::Raise => {
-                                        if self.raise_out_of_sea {
-                                            w.paint_raise_out_of_sea(hit, rad)
-                                        } else {
-                                            w.paint_elevation(
-                                                hit,
-                                                rad,
-                                                self.brush_strength,
-                                                self.brush_falloff,
-                                            )
-                                        }
+                                if self.tool == EditorTool::PaintBiome {
+                                    if w.paint_biome(hit, rad, self.paint_biome_choice) {
+                                        active.needs_climate_upload = true;
+                                        active.dirty = true;
                                     }
-                                    EditorTool::Lower => w.paint_elevation(
+                                } else if self.tool == EditorTool::PaintClimate {
+                                    if w.paint_climate_brush(
                                         hit,
                                         rad,
-                                        -self.brush_strength,
-                                        self.brush_falloff,
-                                    ),
-                                    EditorTool::MountainRange => w.paint_mountain_range(
-                                        hit,
-                                        self.prev_brush_dir,
-                                        rad,
-                                        self.brush_strength,
-                                    ),
-                                    EditorTool::Smooth => w.paint_smooth(
-                                        hit,
-                                        rad,
-                                        (self.brush_strength * 0.45).clamp(0.1, 0.85),
-                                    ),
-                                    EditorTool::Flatten => {
-                                        let target = active.flatten_target_km.unwrap_or(0.5);
-                                        w.paint_flatten(
+                                        self.paint_climate_temp_delta * 0.25,
+                                        self.paint_climate_precip_delta * 0.15,
+                                    ) {
+                                        active.needs_climate_upload = true;
+                                        active.dirty = true;
+                                    }
+                                } else {
+                                    let step_dirty = match self.tool {
+                                        EditorTool::Raise => {
+                                            if self.raise_out_of_sea {
+                                                w.paint_raise_out_of_sea(hit, rad)
+                                            } else {
+                                                w.paint_elevation(
+                                                    hit,
+                                                    rad,
+                                                    self.brush_strength,
+                                                    self.brush_falloff,
+                                                )
+                                            }
+                                        }
+                                        EditorTool::Lower => w.paint_elevation(
                                             hit,
                                             rad,
-                                            target,
-                                            (self.brush_strength * 0.65).clamp(0.35, 1.0),
-                                        )
-                                    }
-                                    _ => [None; 6],
-                                };
-                                merge_dirty_rects(&mut active.pending_dirty_rects, step_dirty);
+                                            -self.brush_strength,
+                                            self.brush_falloff,
+                                        ),
+                                        EditorTool::MountainRange => w.paint_mountain_range(
+                                            hit,
+                                            self.prev_brush_dir,
+                                            rad,
+                                            self.brush_strength,
+                                        ),
+                                        EditorTool::Smooth => w.paint_smooth(
+                                            hit,
+                                            rad,
+                                            (self.brush_strength * 0.45).clamp(0.1, 0.85),
+                                        ),
+                                        EditorTool::Flatten => {
+                                            let target = active.flatten_target_km.unwrap_or(0.5);
+                                            w.paint_flatten(
+                                                hit,
+                                                rad,
+                                                target,
+                                                (self.brush_strength * 0.65).clamp(0.35, 1.0),
+                                            )
+                                        }
+                                        _ => [None; 6],
+                                    };
+                                    merge_dirty_rects(&mut active.pending_dirty_rects, step_dirty);
+                                    active.dirty = true;
+                                }
                                 self.prev_brush_dir = Some(hit);
-                                active.dirty = true;
                             }
                         } else if let Some(snap) = active.stroke_snapshot.take() {
                             active.undo_stack.push(snap);
                             active.redo_stack.clear();
                             active.flatten_target_km = None;
                             self.prev_brush_dir = None;
+                            if self.auto_recompute_climate
+                                && !matches!(
+                                    self.tool,
+                                    EditorTool::PaintBiome | EditorTool::PaintClimate
+                                )
+                            {
+                                Arc::make_mut(&mut active.world).recompute_climate();
+                                active.needs_climate_upload = true;
+                            }
                         }
                     } else if self.tool == EditorTool::River && response.clicked() {
                         if let Some(hit) = pointer_dir {
@@ -2560,12 +2746,17 @@ impl PlanetariaApp {
                     if active.needs_full_upload {
                         renderer.upload_full_world(wgpu_state, &active.world);
                         active.needs_full_upload = false;
+                        active.needs_climate_upload = false;
                         active.needs_river_upload = false;
                         active.needs_sector_upload = false;
                         active.pending_dirty_rects = None;
                     } else {
                         if let Some(dirty) = active.pending_dirty_rects.take() {
                             renderer.upload_dirty_rects(wgpu_state, &active.world, &dirty);
+                        }
+                        if active.needs_climate_upload {
+                            renderer.upload_climate(wgpu_state, &active.world);
+                            active.needs_climate_upload = false;
                         }
                         if active.needs_sector_upload {
                             renderer.upload_all_detail_sectors(wgpu_state, &active.world);
@@ -2896,10 +3087,12 @@ impl PlanetariaApp {
                         refined_cnt
                     );
 
-                    let hud_text = if let Some((lat, lon, elev, crust)) = &self.hover_info {
+                    let hud_text = if let Some((lat, lon, elev, biome, temp_c, precip_mm)) =
+                        &self.hover_info
+                    {
                         format!(
-                            "{}View Alt: {:.0} km   |   {:.2} deg, {:.2} deg   |   Elev: {:.2} km ({})",
-                            stats_str, effective_alt_km, lat, lon, elev, crust
+                            "{}Alt: {:.0} km  |  {:.1}°, {:.1}°  |  Elev: {:.2} km  |  {:.1} C  |  {:.0} mm  |  {}",
+                            stats_str, effective_alt_km, lat, lon, elev, temp_c, precip_mm, biome
                         )
                     } else {
                         format!(

@@ -4,10 +4,11 @@ use eframe::egui_wgpu::wgpu::util::DeviceExt;
 use eframe::egui_wgpu::{self, wgpu};
 use glam::{DVec3, Mat4, Vec3};
 use planetaria_core::{
-    face_uv_to_sphere, sphere_to_face_uv, CubeFace, PlanetArchetype, TileId,
+    face_uv_to_sphere, CubeFace, PlanetArchetype, TileId,
 };
 use planetaria_tectonics::{
-    DirtyFaceRects, TectonicWorld, LOCAL_SECTOR_LOD, LOCAL_SECTOR_RES, SECTOR_LAT_BANDS,
+    BiomeId, ClimateField, DirtyFaceRects, TectonicWorld, LOCAL_SECTOR_LOD, LOCAL_SECTOR_RES,
+    SECTOR_LAT_BANDS,
 };
 use std::collections::HashMap;
 
@@ -18,6 +19,9 @@ const MAX_LAKES_UNIFORM: usize = 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
     Terrain,
+    Temperature,
+    Precipitation,
+    Currents,
     Plates,
     Stress,
 }
@@ -26,6 +30,9 @@ impl ViewMode {
     pub fn label(self) -> &'static str {
         match self {
             ViewMode::Terrain => "Terrain",
+            ViewMode::Temperature => "Temp",
+            ViewMode::Precipitation => "Precip",
+            ViewMode::Currents => "Currents",
             ViewMode::Plates => "Plates",
             ViewMode::Stress => "Stress",
         }
@@ -33,7 +40,10 @@ impl ViewMode {
 
     pub fn next(self) -> Self {
         match self {
-            ViewMode::Terrain => ViewMode::Plates,
+            ViewMode::Terrain => ViewMode::Temperature,
+            ViewMode::Temperature => ViewMode::Precipitation,
+            ViewMode::Precipitation => ViewMode::Currents,
+            ViewMode::Currents => ViewMode::Plates,
             ViewMode::Plates => ViewMode::Stress,
             ViewMode::Stress => ViewMode::Terrain,
         }
@@ -88,6 +98,7 @@ struct Uniforms {
 @group(0) @binding(4) var detail_lut: texture_2d<u32>;
 @group(0) @binding(5) var detail_atlas: texture_2d_array<f32>;
 @group(0) @binding(6) var climate_cube: texture_2d_array<f32>;
+@group(0) @binding(7) var biome_cube: texture_2d_array<f32>;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -447,119 +458,179 @@ fn sample_carto_elevation(dir: vec3<f32>, px_km: f32, stress_pos: f32) -> f32 {
     return base_h + (coast_fret + crag) * detail_str;
 }
 
-// Loremapper Fantasy Atlas water ramp (linear RGB for Rgba8UnormSrgb target)
-fn ocean_color(h: f32) -> vec3<f32> {
+// Distinct linear RGB colors per physical BiomeId (0..13 land, 14..17 ocean)
+fn biome_base_color(id: i32, h: f32) -> vec3<f32> {
+    if id == 0 {
+        return vec3<f32>(0.011, 0.156, 0.026); // TropicalRainforest #1B6E2D (Deep jungle green)
+    }
+    if id == 1 {
+        return vec3<f32>(0.036, 0.254, 0.044); // TropicalSeasonalForest #358A3B
+    }
+    if id == 2 {
+        return vec3<f32>(0.026, 0.254, 0.054); // TemperateBroadleafForest #2D8A42
+    }
+    if id == 3 {
+        return vec3<f32>(0.007, 0.074, 0.033); // BorealTaiga #144D33 (Deeper pine green)
+    }
+    if id == 4 {
+        return vec3<f32>(0.270, 0.638, 0.078); // Grassland #8FD14F (Bright lime green)
+    }
+    if id == 5 {
+        return vec3<f32>(0.462, 0.584, 0.072); // Savanna #B5C94C
+    }
+    if id == 6 {
+        return vec3<f32>(0.262, 0.392, 0.076); // MediterraneanScrub #8DA84E
+    }
+    if id == 7 {
+        return vec3<f32>(0.597, 0.479, 0.107); // Steppe #CBB85C
+    }
+    if id == 8 {
+        return vec3<f32>(0.807, 0.552, 0.138); // HotDesert #E8C468
+    }
+    if id == 9 {
+        return vec3<f32>(0.672, 0.515, 0.246); // ColdDesert #D6BE88
+    }
+    if id == 10 {
+        return vec3<f32>(0.061, 0.171, 0.091); // Swamp #467355
+    }
+    if id == 11 {
+        return vec3<f32>(0.258, 0.305, 0.188); // Tundra #8C9678
+    }
+    if id == 12 {
+        return vec3<f32>(0.250, 0.231, 0.205); // AlpineRock #8A857E
+    }
+    if id == 13 {
+        return vec3<f32>(0.905, 0.940, 1.000); // Glacier #F4F8FF
+    }
+    // Fallback by elevation if out of range
+    return land_color(h, 0.0, 0.0);
+}
+
+fn ocean_regime_color(id: i32, h: f32) -> vec3<f32> {
     let depth = clamp(-h / 6.0, 0.0, 1.0);
     let t = pow(depth, 0.55);
-    let c0 = vec3<f32>(0.347, 0.745, 0.823); // #9fe0ea bright coastal shallows
-    let c1 = vec3<f32>(0.147, 0.546, 0.723); // #6cc3dd turquoise shelf
-    let c2 = vec3<f32>(0.049, 0.332, 0.597); // #3f9ccb vibrant cerulean
-    let c3 = vec3<f32>(0.025, 0.188, 0.434); // #2c78b0 deep sapphire
-    let c4 = vec3<f32>(0.014, 0.109, 0.287); // #1f5d92 abyssal blue
-    if t < 0.06 {
-        return mix(c0, c1, t / 0.06);
+    if id == 17 {
+        // SeaIce #D9EEF7
+        return vec3<f32>(0.694, 0.855, 0.928);
     }
-    if t < 0.25 {
-        return mix(c1, c2, (t - 0.06) / 0.19);
-    }
-    if t < 0.60 {
-        return mix(c2, c3, (t - 0.25) / 0.35);
-    }
-    return mix(c3, c4, (t - 0.60) / 0.40);
-}
-
-// Loremapper Fantasy Atlas land hypsometric ramp (linear RGB for Rgba8UnormSrgb target)
-fn land_color(h: f32, slope: f32, arch: f32) -> vec3<f32> {
-    if arch > 4.5 {
-        let t = clamp(h * 0.5 + 0.5, 0.0, 1.0);
-        return vec3<f32>(0.56 + 0.34 * t, 0.40 + 0.38 * t, 0.25 + 0.30 * t);
-    }
-    if arch > 1.5 && arch < 2.5 {
-        let t = clamp(h / 6.0, 0.0, 1.0);
-        return mix(vec3<f32>(0.36, 0.14, 0.07), vec3<f32>(0.76, 0.36, 0.18), t);
-    }
-    if arch > 3.5 && arch < 4.5 {
-        let t = clamp(h / 5.0, 0.0, 1.0);
-        return mix(vec3<f32>(0.42, 0.62, 0.80), vec3<f32>(0.90, 0.94, 0.98), t);
-    }
-
-    let e = clamp(h / 7.5, 0.0, 1.0);
-    let l0 = vec3<f32>(0.863, 0.723, 0.352); // #efdca0 warm sandy coast
-    let l1 = vec3<f32>(0.292, 0.578, 0.144); // #93c86b bright coastal green
-    let l2 = vec3<f32>(0.212, 0.497, 0.114); // #7fbb5f lush lowland
-    let l3 = vec3<f32>(0.381, 0.552, 0.144); // #a6c46a chartreuse midland
-    let l4 = vec3<f32>(0.638, 0.552, 0.202); // #d1c47c golden plateau
-    let l5 = vec3<f32>(0.552, 0.323, 0.122); // #c49a62 warm ochre hills
-    let l6 = vec3<f32>(0.332, 0.181, 0.093); // #9c7656 mountain brown
-    let l7 = vec3<f32>(0.694, 0.651, 0.624); // #d9d3cf alpine grey
-    let l8 = vec3<f32>(1.000, 1.000, 1.000); // #ffffff snow crest
-
-    var col = l0;
-    if e < 0.008 {
-        col = mix(l0, l1, e / 0.008);
-    } else if e < 0.065 {
-        col = mix(l1, l2, (e - 0.008) / 0.057);
-    } else if e < 0.170 {
-        col = mix(l2, l3, (e - 0.065) / 0.105);
-    } else if e < 0.300 {
-        col = mix(l3, l4, (e - 0.170) / 0.130);
-    } else if e < 0.450 {
-        col = mix(l4, l5, (e - 0.300) / 0.150);
-    } else if e < 0.620 {
-        col = mix(l5, l6, (e - 0.450) / 0.170);
-    } else if e < 0.780 {
-        col = mix(l6, l7, (e - 0.620) / 0.160);
-    } else {
-        col = mix(l7, l8, (e - 0.780) / 0.220);
-    }
-
-    if slope > 0.075 {
-        let rock_w = clamp((slope - 0.075) / 0.16, 0.0, 0.58);
-        col = mix(col, vec3<f32>(0.340, 0.285, 0.245), rock_w);
-    }
-    return col;
-}
-
-// 3D painted tree-crown stipple for Loremapper-style textured forest canopies
-fn trees_3d(
-    p: vec3<f32>,
-    density: f32,
-    fbase: vec3<f32>,
-    east: vec3<f32>,
-    north: vec3<f32>,
-) -> vec4<f32> {
-    let base_c = vec3<i32>(floor(p - vec3<f32>(0.5)));
-    var best_y: f32 = -1e9;
-    var best = vec4<f32>(0.0);
-    for (var dz: i32 = 0; dz < 2; dz = dz + 1) {
-        for (var dy: i32 = 0; dy < 2; dy = dy + 1) {
-            for (var dx: i32 = 0; dx < 2; dx = dx + 1) {
-                let cell = base_c + vec3<i32>(dx, dy, dz);
-                let h3 = hash3_vec(cell, 409u);
-                if h3.z > density {
-                    continue;
-                }
-                let ctr = vec3<f32>(cell) + vec3<f32>(0.22) + h3 * 0.56;
-                let r = 0.48 + 0.15 * h3.x;
-                let dp = p - ctr;
-                let dist = length(dp) / r;
-                if dist < 1.0 {
-                    let depth_key = -dot(ctr, north);
-                    if depth_key > best_y {
-                        best_y = depth_key;
-                        let sx = dot(dp, east) / r;
-                        let sy = dot(dp, north) / r;
-                        let lit = clamp(1.0 - length(vec2<f32>(sx + 0.28, sy - 0.32)) / 1.45, 0.0, 1.0);
-                        var col = fbase * (0.64 + 0.68 * lit) * (0.88 + 0.20 * h3.y);
-                        let rim = smoothstep(0.68, 0.96, dist);
-                        col = mix(col, fbase * 0.34, rim * 0.85);
-                        best = vec4<f32>(col, 1.0 - smoothstep(0.90, 1.0, dist));
-                    }
-                }
-            }
+    if id == 14 {
+        // WarmOcean: bright aqua-turquoise shallows -> warm cerulean
+        let s = vec3<f32>(0.055, 0.655, 0.810);
+        let m = vec3<f32>(0.022, 0.380, 0.640);
+        let d = vec3<f32>(0.014, 0.210, 0.480);
+        if t < 0.25 {
+            return mix(s, m, t / 0.25);
         }
+        return mix(m, d, (t - 0.25) / 0.75);
     }
-    return best;
+    if id == 16 {
+        // ColdOcean: cool steel-slate shallows -> deep indigo
+        let s = vec3<f32>(0.107, 0.275, 0.435);
+        let m = vec3<f32>(0.032, 0.120, 0.265);
+        let d = vec3<f32>(0.010, 0.042, 0.125);
+        if t < 0.25 {
+            return mix(s, m, t / 0.25);
+        }
+        return mix(m, d, (t - 0.25) / 0.75);
+    }
+    // TemperateOcean (15): balanced Loremapper cerulean
+    let s = vec3<f32>(0.125, 0.520, 0.745);
+    let m = vec3<f32>(0.028, 0.235, 0.495);
+    let d = vec3<f32>(0.014, 0.110, 0.295);
+    if t < 0.25 {
+        return mix(s, m, t / 0.25);
+    }
+    return mix(m, d, (t - 0.25) / 0.75);
+}
+
+fn load_biome_id(dir: vec3<f32>, macro_res: f32) -> i32 {
+    let fuv = sphere_to_face_uv(dir);
+    let face_idx = i32(round(fuv.z));
+    let res_i = max(i32(round(macro_res)), 8);
+    let max_c = res_i - 1;
+    let ix = clamp(i32(floor((fuv.x * 0.5 + 0.5) * f32(res_i))), 0, max_c);
+    let iy = clamp(i32(floor((fuv.y * 0.5 + 0.5) * f32(res_i))), 0, max_c);
+    let b = textureLoad(biome_cube, vec2<i32>(ix, iy), face_idx, 0).r;
+    return i32(round(b * 255.0));
+}
+
+fn fallback_land_biome(temp_c: f32, precip_mm: f32, ai: f32, h: f32) -> i32 {
+    if temp_c < -9.5 || h > 4.6 {
+        return 13; // Glacier
+    }
+    if h > 2.8 && temp_c < 4.0 {
+        return 12; // AlpineRock
+    }
+    if temp_c < -1.5 {
+        return 11; // Tundra
+    }
+    if ai < 0.24 || precip_mm < 210.0 {
+        if temp_c >= 12.0 {
+            return 8; // HotDesert
+        }
+        return 9; // ColdDesert
+    }
+    if ai < 0.48 {
+        if temp_c >= 19.0 {
+            return 5; // Savanna
+        }
+        return 7; // Steppe
+    }
+    if ai < 0.88 {
+        return 4; // Grassland
+    }
+    if temp_c >= 20.0 {
+        if precip_mm >= 1750.0 {
+            return 0; // TropicalRainforest
+        }
+        return 1; // TropicalSeasonalForest
+    }
+    if temp_c >= 4.5 {
+        return 2; // TemperateBroadleafForest
+    }
+    return 3; // BorealTaiga
+}
+
+fn temp_heatmap(temp_c: f32) -> vec3<f32> {
+    let t = clamp((temp_c + 40.0) / 80.0, 0.0, 1.0); // -40C .. +40C
+    let c0 = vec3<f32>(0.12, 0.08, 0.42); // -40C deep violet
+    let c1 = vec3<f32>(0.04, 0.28, 0.72); // -20C cold blue
+    let c2 = vec3<f32>(0.10, 0.68, 0.78); //   0C cyan
+    let c3 = vec3<f32>(0.22, 0.72, 0.18); // +14C green
+    let c4 = vec3<f32>(0.90, 0.68, 0.08); // +26C gold
+    let c5 = vec3<f32>(0.82, 0.08, 0.04); // +40C crimson
+    if t < 0.25 {
+        return mix(c0, c1, t / 0.25);
+    }
+    if t < 0.50 {
+        return mix(c1, c2, (t - 0.25) / 0.25);
+    }
+    if t < 0.675 {
+        return mix(c2, c3, (t - 0.50) / 0.175);
+    }
+    if t < 0.825 {
+        return mix(c3, c4, (t - 0.675) / 0.15);
+    }
+    return mix(c4, c5, (t - 0.825) / 0.175);
+}
+
+fn precip_heatmap(precip_mm: f32) -> vec3<f32> {
+    let t = clamp(precip_mm / 2800.0, 0.0, 1.0);
+    let c0 = vec3<f32>(0.78, 0.56, 0.22); // arid tan
+    let c1 = vec3<f32>(0.72, 0.72, 0.18); // semi-arid yellow
+    let c2 = vec3<f32>(0.20, 0.64, 0.24); // moderate green
+    let c3 = vec3<f32>(0.05, 0.46, 0.58); // humid teal
+    let c4 = vec3<f32>(0.02, 0.15, 0.58); // monsoon blue
+    if t < 0.12 {
+        return mix(c0, c1, t / 0.12);
+    }
+    if t < 0.35 {
+        return mix(c1, c2, (t - 0.12) / 0.23);
+    }
+    if t < 0.65 {
+        return mix(c2, c3, (t - 0.35) / 0.30);
+    }
+    return mix(c3, c4, (t - 0.65) / 0.35);
 }
 
 @fragment
@@ -574,6 +645,7 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
     let face_idx = i32(round(fuv.z));
     let meta_sample = textureSample(meta_cube, meta_sampler, face_uv01, face_idx);
     let clim_sample = textureSample(climate_cube, meta_sampler, face_uv01, face_idx);
+    let wind_sample = textureSample(biome_cube, meta_sampler, face_uv01, face_idx);
     let stress_val = meta_sample.a * 2.0 - 1.0;
 
     let h = sample_carto_elevation(dir, px_km, max(stress_val, 0.0));
@@ -583,9 +655,21 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
     let v = normalize(u.cam_pos.xyz - in.world_pos);
     let view_mode = u.params.w;
 
-    if view_mode > 0.5 {
+    // Decoded physical climate variables from climate_cube
+    let temp_mean_c = clim_sample.r * 100.0 - 50.0;
+    let precip_mm = clim_sample.g * 3500.0;
+    let current_c = clim_sample.b * 16.0 - 8.0;
+    let aridity = clim_sample.a * 3.0;
+
+    let aa = clamp(h_fw * 0.70, 0.0010, 0.014);
+    let land_mask = smoothstep(-aa, aa, h);
+    let coast_ink = 1.0 - smoothstep(0.0, aa * 1.38, abs(h));
+    let ink_col = vec3<f32>(0.014, 0.042, 0.068); // #1f3a4a
+
+    // Plates (4) & Stress (5)
+    if view_mode > 3.5 {
         var col = meta_sample.rgb;
-        if view_mode > 1.5 {
+        if view_mode > 4.5 {
             if stress_val > 0.12 {
                 col = mix(vec3<f32>(0.18, 0.20, 0.24), vec3<f32>(0.88, 0.22, 0.12), clamp(stress_val, 0.0, 1.0));
             } else if stress_val < -0.12 {
@@ -594,6 +678,34 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
                 col = vec3<f32>(0.16, 0.18, 0.22);
             }
         }
+        let rim = 0.88 + 0.12 * max(dot(dir, v), 0.0);
+        return vec4<f32>(clamp(col * rim, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    }
+
+    // Temperature (1), Precipitation (2), Ocean Currents & Winds (3)
+    if view_mode > 0.5 {
+        var col = temp_heatmap(temp_mean_c);
+        if view_mode > 1.5 && view_mode < 2.5 {
+            col = precip_heatmap(precip_mm);
+        } else if view_mode > 2.5 {
+            // Ocean currents (warm red/orange vs cold cyan/blue) + surface wind streamlines
+            let cur_norm = clamp(current_c / 5.5, -1.0, 1.0);
+            var sea_cur = vec3<f32>(0.04, 0.16, 0.30);
+            if cur_norm > 0.0 {
+                sea_cur = mix(sea_cur, vec3<f32>(0.88, 0.24, 0.06), cur_norm);
+            } else {
+                sea_cur = mix(sea_cur, vec3<f32>(0.12, 0.72, 0.94), -cur_norm);
+            }
+            let land_bg = vec3<f32>(0.16, 0.18, 0.20) * (0.85 + 0.15 * clamp(h / 4.0, 0.0, 1.0));
+            col = mix(sea_cur, land_bg, land_mask);
+            // Wind direction streaks
+            let we = wind_sample.g * 2.0 - 1.0;
+            let wn = wind_sample.b * 2.0 - 1.0;
+            let w_phase = (dir.x * we + dir.z * wn + dir.y * wn) * 48.0;
+            let streak = smoothstep(0.70, 0.96, sin(w_phase));
+            col = mix(col, vec3<f32>(0.85, 0.92, 0.98), streak * 0.22);
+        }
+        col = mix(col, ink_col, coast_ink * 0.82);
         let rim = 0.88 + 0.12 * max(dot(dir, v), 0.0);
         return vec4<f32>(clamp(col * rim, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }
@@ -638,19 +750,40 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // 1-pixel razor-sharp anti-aliased shoreline + crisp Loremapper dark-navy coastal ink
-    let aa = clamp(h_fw * 0.70, 0.0010, 0.014);
-    let land_mask = smoothstep(-aa, aa, h);
-    let coast_ink = 1.0 - smoothstep(0.0, aa * 1.38, abs(h));
-    let ink_col = vec3<f32>(0.014, 0.042, 0.068); // #1f3a4a
+    // Domain-warped organic biome boundary jitter (prevents 96x96 square biome edges)
+    let macro_res_f = max(u.params.y, 16.0);
+    let jit_amp = 0.75 / macro_res_f;
+    let j_dir = normalize(
+        dir + east * (noise3(dir * 26.0, 41u) * jit_amp) + north * (noise3(dir * 26.0, 89u) * jit_amp)
+    );
+    var bid = load_biome_id(j_dir, macro_res_f);
 
-    // Ocean depth colors + subtle underwater relief shading + concentric coastal ripples
-    var sea_c = ocean_color(min(h, 0.0));
+    // Ocean depth + thermal regime colors (Warm / Temperate / Cold / Sea Ice) + coastal ripples
+    var sea_id = bid;
+    if sea_id < 14 {
+        sea_id = load_biome_id(dir, macro_res_f);
+    }
+    if sea_id < 14 {
+        if temp_mean_c < -1.8 {
+            sea_id = 17;
+        } else if temp_mean_c >= 21.0 || (temp_mean_c >= 16.0 && current_c >= 2.2) {
+            sea_id = 14;
+        } else if temp_mean_c < 6.5 || (temp_mean_c < 12.0 && current_c <= -2.2) {
+            sea_id = 16;
+        } else {
+            sea_id = 15;
+        }
+    }
+    var sea_c = ocean_regime_color(sea_id, min(h, 0.0));
     sea_c = sea_c * (1.0 + shade * 0.14);
     sea_c = sea_c * (0.985 + 0.03 * noise3(dir * 22.0, 13u));
+    if sea_id == 17 {
+        let crack = smoothstep(0.58, 0.85, abs(noise3(dir * 38.0, 501u)));
+        sea_c = mix(sea_c, vec3<f32>(0.24, 0.48, 0.66), crack * 0.28);
+    }
 
     let dist_px = h / max(h_fw, 0.0015);
-    if dist_px < 0.0 && h > -0.75 {
+    if dist_px < 0.0 && h > -0.75 && sea_id != 17 {
         let dp = -dist_px;
         let rk = (dp - 4.0) / 5.5;
         if rk > 0.0 && rk < 3.5 {
@@ -662,63 +795,69 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Land hypsometric base + Fantasy Atlas biomes (grass, steppe, desert, forest canopy, rock, snow)
+    // Land biomes (with strict ocean-id guard so coastlines never smear sea blue onto beaches)
+    var land_id = bid;
+    if land_id >= 14 {
+        land_id = load_biome_id(dir, macro_res_f);
+    }
+    if land_id >= 14 {
+        land_id = fallback_land_biome(temp_mean_c, precip_mm, aridity, max(h, 0.0));
+    }
+
     var land_c = land_color(max(h, 0.0), slope_mag, arch);
     let earth_like = arch < 1.5 || (arch > 2.5 && arch < 3.5);
     var forest_amt = 0.0;
     var snow_amt = 0.0;
 
     if earth_like {
-        let edge_n = noise3(dir * 18.0, 211u) * 0.22 + noise3(dir * 42.0, 223u) * 0.10;
-        let lush = clamp(clim_sample.a + edge_n * 0.45, 0.0, 1.0);
-        let desert_w = clamp(clim_sample.g + edge_n * 0.35, 0.0, 1.0) * smoothstep(2.8, 0.6, h);
-        forest_amt = clamp(clim_sample.r + edge_n * 0.45, 0.0, 1.0) * smoothstep(3.4, 1.5, h);
-        snow_amt = clamp(clim_sample.b + smoothstep(4.2, 6.0, h) + edge_n * 0.25, 0.0, 1.0);
+        let b_col = biome_base_color(land_id, max(h, 0.0));
+        let beach_keep = select(smoothstep(0.012, 0.065, h), 1.0, land_id == 13 || land_id == 11);
+        let beach_col = vec3<f32>(0.863, 0.723, 0.352); // #EFDCA0 warm sand beach rim
+        land_c = mix(beach_col, b_col * (0.94 + 0.12 * noise3(dir * 26.0, 311u)), beach_keep);
 
-        let beach_keep = smoothstep(0.02, 0.14, h);
-        let grass_col = vec3<f32>(0.347, 0.651, 0.156) * (0.92 + 0.16 * noise3(dir * 28.0, 311u)); // #9fd36e
-        let steppe_col = vec3<f32>(0.687, 0.624, 0.223) * (0.94 + 0.12 * noise3(dir * 22.0, 317u)); // #d8cf82
-        let biome_base = mix(steppe_col, grass_col, lush);
-        land_c = mix(land_c, mix(biome_base, land_c, smoothstep(1.2, 3.6, h)), 0.72 * beach_keep);
-
-        if desert_w > 0.02 {
-            let dune_warp = noise3(dir * 14.0, 331u) * 6.0 + noise3(dir * 34.0, 337u) * 2.5;
-            let dune = sin(dune_warp);
-            var sand_col = vec3<f32>(0.888, 0.665, 0.275); // #f2d58f
-            sand_col = sand_col * (1.0 + 0.07 * smoothstep(0.55, 1.0, dune) - 0.06 * smoothstep(0.2, -0.6, dune));
-            land_c = mix(land_c, sand_col, desert_w * 0.85 * beach_keep);
+        // High-elevation alpine rock / glacier transitions
+        if slope_mag > 0.08 && h > 1.5 && land_id != 13 {
+            let rock_w = clamp((slope_mag - 0.08) / 0.15, 0.0, 0.78) * smoothstep(1.5, 2.7, h);
+            land_c = mix(land_c, biome_base_color(12, h), rock_w);
+        }
+        if h > 4.6 && land_id != 13 {
+            let cap_w = smoothstep(4.6, 5.8, h);
+            land_c = mix(land_c, biome_base_color(13, h), cap_w);
+            snow_amt = max(snow_amt, cap_w);
+        }
+        if land_id == 13 {
+            snow_amt = 1.0;
         }
 
-        if forest_amt > 0.02 {
-            let fbase = vec3<f32>(0.049, 0.275, 0.060); // #3f8f45 rich emerald forest
-            let dens = smoothstep(0.05, 0.62, forest_amt + noise3(dir * 24.0, 353u) * 0.16);
-            // Screen-space LOD tree crowns (~5.5 px per cluster) so canopy reads crisp at any zoom
+        // Sand dunes on HotDesert (8) & ColdDesert (9)
+        if land_id == 8 || land_id == 9 {
+            let dune = sin(noise3(dir * 14.0, 331u) * 6.0 + noise3(dir * 34.0, 337u) * 2.5);
+            land_c = land_c * (1.0 + 0.07 * smoothstep(0.55, 1.0, dune) - 0.06 * smoothstep(0.2, -0.6, dune));
+        }
+
+        // Marsh pools on Swamp (10)
+        if land_id == 10 {
+            let pool = smoothstep(0.35, 0.60, noise3(dir * 36.0, 373u));
+            land_c = mix(land_c, vec3<f32>(0.025, 0.145, 0.195), pool * 0.45);
+        }
+
+        // Textured 3D tree-crown stippling for Jungle (0), Seasonal Forest (1), Broadleaf (2), and Pine Taiga (3)
+        if land_id <= 3 {
+            forest_amt = 1.0;
+            let dens = select(0.78, 0.90, land_id == 0);
             let earth_circ = 6.2831853 * radius_km;
-            let target_km = max(px_km * 5.8, 0.28);
+            let target_km = max(px_km * 5.6, 0.28);
             let tl = clamp(log2(max(earth_circ / target_km, 8.0)) - 2.6, 2.0, 9.0);
             let t0 = floor(tl);
             let sa = exp2(t0);
-            let ta = trees_3d(dir * sa, dens, fbase, east, north);
-            let tb = trees_3d(dir * sa * 2.0 + vec3<f32>(0.17, 0.37, 0.11), dens, fbase, east, north);
+            let ta = trees_3d(dir * sa, dens, b_col, east, north);
+            let tb = trees_3d(dir * sa * 2.0 + vec3<f32>(0.17, 0.37, 0.11), dens, b_col, east, north);
             let tm = smoothstep(0.28, 0.72, tl - t0);
             let tr = mix(ta, tb, tm);
-            let floor_col = mix(land_c, fbase * 0.74, dens * 0.85);
+            let floor_col = b_col * 0.76;
             let canopy = mix(floor_col, tr.rgb, tr.a * 0.92);
-            let flat_forest = mix(land_c, fbase * (0.86 + 0.22 * noise3(dir * 32.0, 367u)), dens);
             let crowns_vis = clamp(1.0 - smoothstep(14.0, 46.0, px_km) * 0.45, 0.45, 1.0);
-            let fcol = mix(flat_forest, canopy, crowns_vis);
-            land_c = mix(land_c, fcol, smoothstep(0.04, 0.50, forest_amt) * beach_keep);
-        }
-
-        if slope_mag > 0.065 && h > 1.2 {
-            let rock_w = clamp((slope_mag - 0.065) / 0.14, 0.0, 0.75) * smoothstep(1.2, 2.4, h);
-            let rock_col = vec3<f32>(0.386, 0.332, 0.279) * (0.86 + 0.28 * noise3(dir * 45.0, 389u));
-            land_c = mix(land_c, rock_col, rock_w * (1.0 - snow_amt * 0.7));
-        }
-
-        if snow_amt > 0.02 {
-            let snow_col = vec3<f32>(0.940, 0.965, 1.000); // #f8fbff
-            land_c = mix(land_c, snow_col, snow_amt * beach_keep);
+            land_c = mix(land_c, mix(b_col, canopy, crowns_vis), beach_keep);
         }
     }
 
@@ -844,6 +983,7 @@ pub struct StreamedGlobeRenderer {
     macro_res: u32,
     meta_tex: wgpu::Texture,
     climate_tex: wgpu::Texture,
+    biome_tex: wgpu::Texture,
     meta_sampler: wgpu::Sampler,
 
     detail_lut_tex: wgpu::Texture,
@@ -957,6 +1097,16 @@ impl StreamedGlobeRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -1001,6 +1151,13 @@ impl StreamedGlobeRenderer {
             &vec![0u8; 6 * 16 * 16 * 4],
             "planetaria_climate_cube",
         );
+        let biome_tex = create_rgba8_cube(
+            device,
+            queue,
+            macro_res,
+            &vec![0u8; 6 * 16 * 16 * 4],
+            "planetaria_biome_cube",
+        );
         let detail_lut_tex = create_lut_tex(device, queue);
         let detail_atlas_tex = create_detail_atlas_tex(device);
 
@@ -1011,6 +1168,7 @@ impl StreamedGlobeRenderer {
             &height_tex,
             &meta_tex,
             &climate_tex,
+            &biome_tex,
             &meta_sampler,
             &detail_lut_tex,
             &detail_atlas_tex,
@@ -1225,6 +1383,7 @@ impl StreamedGlobeRenderer {
             macro_res,
             meta_tex,
             climate_tex,
+            biome_tex,
             meta_sampler,
             detail_lut_tex,
             detail_atlas_tex,
@@ -1267,7 +1426,7 @@ impl StreamedGlobeRenderer {
         self.offscreen.depth_view = depth_view;
     }
 
-    /// Uploads full world heights, macro plate/stress cube, detail atlas sectors, and Bezier rivers.
+    /// Uploads full world heights, macro plate/stress cube, physical climate & biomes, detail atlas, and Bezier rivers.
     pub fn upload_full_world(&mut self, render_state: &egui_wgpu::RenderState, world: &TectonicWorld) {
         self.upload_height_and_meta(
             render_state,
@@ -1276,9 +1435,45 @@ impl StreamedGlobeRenderer {
             world.macro_res as u32,
             &world.cells,
             &world.plates,
+            Some(&world.climate),
         );
         self.upload_all_detail_sectors(render_state, world);
         self.upload_rivers(render_state, world);
+    }
+
+    /// Fast partial climate/biome-only upload when painting biomes or tweaking climate sliders.
+    pub fn upload_climate(&self, render_state: &egui_wgpu::RenderState, world: &TectonicWorld) {
+        let m_res = world.macro_res as u32;
+        if m_res != self.macro_res {
+            return;
+        }
+        let (climate_bytes, biome_bytes) =
+            pack_climate_and_biome(&world.climate, m_res as usize, &world.heights_km, world.resolution);
+        let queue = &render_state.queue;
+        for (tex, bytes) in [
+            (&self.climate_tex, &climate_bytes),
+            (&self.biome_tex, &biome_bytes),
+        ] {
+            queue.write_texture(
+                wgpu::ImageCopyTexture {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(m_res * 4),
+                    rows_per_image: Some(m_res),
+                },
+                wgpu::Extent3d {
+                    width: m_res,
+                    height: m_res,
+                    depth_or_array_layers: 6,
+                },
+            );
+        }
     }
 
     /// Fast partial timeline keyframe upload (`96x96x6` -> `< 0.5 ms` per scrubbed epoch).
@@ -1297,6 +1492,7 @@ impl StreamedGlobeRenderer {
             macro_res as u32,
             cells,
             plates,
+            None,
         );
         if !self.slot_map.is_empty() {
             self.slot_map.clear();
@@ -1324,6 +1520,7 @@ impl StreamedGlobeRenderer {
         self.river_icount = 0;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn upload_height_and_meta(
         &mut self,
         render_state: &egui_wgpu::RenderState,
@@ -1332,6 +1529,7 @@ impl StreamedGlobeRenderer {
         new_m_res: u32,
         cells: &[planetaria_tectonics::TectonicCell],
         plates: &[planetaria_tectonics::TectonicPlate],
+        climate: Option<&ClimateField>,
     ) {
         let device = &render_state.device;
         let queue = &render_state.queue;
@@ -1376,7 +1574,11 @@ impl StreamedGlobeRenderer {
             meta_bytes.push(stress_u8);
         }
 
-        let climate_bytes = compute_climate_cube(new_h_res as usize, heights_km, new_m_res as usize);
+        let (climate_bytes, biome_bytes) = if let Some(clim) = climate {
+            pack_climate_and_biome(clim, new_m_res as usize, heights_km, new_h_res as usize)
+        } else {
+            preview_climate_and_biome(new_h_res as usize, heights_km, new_m_res as usize)
+        };
 
         if self.macro_res != new_m_res {
             self.macro_res = new_m_res;
@@ -1394,46 +1596,40 @@ impl StreamedGlobeRenderer {
                 &climate_bytes,
                 "planetaria_climate_cube",
             );
+            self.biome_tex = create_rgba8_cube(
+                device,
+                queue,
+                new_m_res,
+                &biome_bytes,
+                "planetaria_biome_cube",
+            );
             rebuilt = true;
         } else {
-            queue.write_texture(
-                wgpu::ImageCopyTexture {
-                    texture: &self.meta_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &meta_bytes,
-                wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(new_m_res * 4),
-                    rows_per_image: Some(new_m_res),
-                },
-                wgpu::Extent3d {
-                    width: new_m_res,
-                    height: new_m_res,
-                    depth_or_array_layers: 6,
-                },
-            );
-            queue.write_texture(
-                wgpu::ImageCopyTexture {
-                    texture: &self.climate_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &climate_bytes,
-                wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(new_m_res * 4),
-                    rows_per_image: Some(new_m_res),
-                },
-                wgpu::Extent3d {
-                    width: new_m_res,
-                    height: new_m_res,
-                    depth_or_array_layers: 6,
-                },
-            );
+            for (tex, bytes) in [
+                (&self.meta_tex, &meta_bytes),
+                (&self.climate_tex, &climate_bytes),
+                (&self.biome_tex, &biome_bytes),
+            ] {
+                queue.write_texture(
+                    wgpu::ImageCopyTexture {
+                        texture: tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    bytes,
+                    wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(new_m_res * 4),
+                        rows_per_image: Some(new_m_res),
+                    },
+                    wgpu::Extent3d {
+                        width: new_m_res,
+                        height: new_m_res,
+                        depth_or_array_layers: 6,
+                    },
+                );
+            }
         }
 
         if rebuilt {
@@ -1444,6 +1640,7 @@ impl StreamedGlobeRenderer {
                 &self.height_tex,
                 &self.meta_tex,
                 &self.climate_tex,
+                &self.biome_tex,
                 &self.meta_sampler,
                 &self.detail_lut_tex,
                 &self.detail_atlas_tex,
@@ -1666,8 +1863,11 @@ impl StreamedGlobeRenderer {
         };
         let vm_id = match view_mode {
             ViewMode::Terrain => 0.0,
-            ViewMode::Plates => 1.0,
-            ViewMode::Stress => 2.0,
+            ViewMode::Temperature => 1.0,
+            ViewMode::Precipitation => 2.0,
+            ViewMode::Currents => 3.0,
+            ViewMode::Plates => 4.0,
+            ViewMode::Stress => 5.0,
         };
         let mut lakes_pos = [[0.0_f32; 4]; MAX_LAKES_UNIFORM];
         let mut lakes_lvl = [[0.0_f32; 4]; MAX_LAKES_UNIFORM];
@@ -1858,6 +2058,7 @@ fn build_globe_bg(
     height_tex: &wgpu::Texture,
     meta_tex: &wgpu::Texture,
     climate_tex: &wgpu::Texture,
+    biome_tex: &wgpu::Texture,
     meta_sampler: &wgpu::Sampler,
     detail_lut_tex: &wgpu::Texture,
     detail_atlas_tex: &wgpu::Texture,
@@ -1871,6 +2072,10 @@ fn build_globe_bg(
         ..Default::default()
     });
     let c_view = climate_tex.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    let b_view = biome_tex.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
     });
@@ -1911,6 +2116,10 @@ fn build_globe_bg(
                 binding: 6,
                 resource: wgpu::BindingResource::TextureView(&c_view),
             },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(&b_view),
+            },
         ],
     })
 }
@@ -1942,105 +2151,108 @@ fn create_r32_cube(
     )
 }
 
-#[inline]
-fn smoothstep_f32(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-#[inline]
-fn sample_height_nearest(heights_km: &[f32], h_res: usize, dir: DVec3) -> f32 {
-    if heights_km.is_empty() || h_res == 0 {
-        return 0.0;
-    }
-    let (face, u, v) = sphere_to_face_uv(dir);
-    let x = (((u + 1.0) * 0.5) * h_res as f64)
-        .floor()
-        .clamp(0.0, (h_res - 1) as f64) as usize;
-    let y = (((v + 1.0) * 0.5) * h_res as f64)
-        .floor()
-        .clamp(0.0, (h_res - 1) as f64) as usize;
-    let idx = face.index() * h_res * h_res + y * h_res + x;
-    heights_km.get(idx).copied().unwrap_or(0.0)
-}
-
-/// Computes spherical climate (prevailing winds, orographic rain shadows, temperature & moisture)
-/// packed as `[forest, desert, snow, lushness]` into an `Rgba8Unorm` cube array.
-fn compute_climate_cube(h_res: usize, heights_km: &[f32], macro_res: usize) -> Vec<u8> {
+/// Packs the physical `ClimateField` into `[climate_cube, biome_cube]` `Rgba8Unorm` buffers.
+fn pack_climate_and_biome(
+    climate: &ClimateField,
+    macro_res: usize,
+    heights_km: &[f32],
+    h_res: usize,
+) -> (Vec<u8>, Vec<u8>) {
     let total = 6 * macro_res * macro_res;
-    let mut out = vec![0u8; total * 4];
+    if climate.cells.len() != total {
+        return preview_climate_and_biome(h_res, heights_km, macro_res);
+    }
+    let mut c_out = Vec::with_capacity(total * 4);
+    let mut b_out = Vec::with_capacity(total * 4);
+    for c in &climate.cells {
+        let t_u8 = (((c.temp_mean_c + 50.0) / 100.0).clamp(0.0, 1.0) * 255.0) as u8;
+        let p_u8 = ((c.precip_mm / 3500.0).clamp(0.0, 1.0) * 255.0) as u8;
+        let cur_u8 = (((c.ocean_current_c + 8.0) / 16.0).clamp(0.0, 1.0) * 255.0) as u8;
+        let ai_u8 = ((c.aridity_index / 3.0).clamp(0.0, 1.0) * 255.0) as u8;
+        c_out.push(t_u8);
+        c_out.push(p_u8);
+        c_out.push(cur_u8);
+        c_out.push(ai_u8);
+
+        b_out.push(c.biome.id_u8());
+        b_out.push(((c.wind_east * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8);
+        b_out.push(((c.wind_north * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8);
+        b_out.push((((c.temp_warm_c + 40.0) / 90.0).clamp(0.0, 1.0) * 255.0) as u8);
+    }
+    (c_out, b_out)
+}
+
+/// Fast preview climate & biome fallback for the 96x96 timeline epoch scrubber.
+fn preview_climate_and_biome(
+    h_res: usize,
+    heights_km: &[f32],
+    macro_res: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    let total = 6 * macro_res * macro_res;
+    let mut c_out = Vec::with_capacity(total * 4);
+    let mut b_out = Vec::with_capacity(total * 4);
     for face in CubeFace::ALL {
-        let f_idx = face.index();
         for y in 0..macro_res {
             let v = (y as f64 + 0.5) / macro_res as f64 * 2.0 - 1.0;
             for x in 0..macro_res {
                 let u = (x as f64 + 0.5) / macro_res as f64 * 2.0 - 1.0;
                 let dir = face_uv_to_sphere(face, u, v);
-                let elev = sample_height_nearest(heights_km, h_res, dir);
-                let lat = dir.y.clamp(-1.0, 1.0).asin();
-                let abs_lat = lat.abs();
-
-                let t_lat = 28.0_f32 - 46.0_f32 * (abs_lat / std::f64::consts::FRAC_PI_2).powf(1.35) as f32;
-                let t_c = t_lat - 6.5 * elev.max(0.0);
-
-                let ref_up = if dir.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
-                let east = ref_up.cross(dir).normalize_or_zero();
-                let north = dir.cross(east).normalize_or_zero();
-
-                let lat_deg = abs_lat.to_degrees();
-                let hemi = if lat >= 0.0 { 1.0 } else { -1.0 };
-                let wind_from = if lat_deg < 30.0 {
-                    (east - north * hemi * 0.35).normalize_or_zero()
-                } else if lat_deg < 60.0 {
-                    (-east - north * hemi * 0.30).normalize_or_zero()
+                let idx = TectonicWorld::dir_to_cell_index(dir, h_res.max(1));
+                let elev = heights_km.get(idx).copied().unwrap_or(0.0);
+                let lat_rad = dir.y.clamp(-1.0, 1.0).asin();
+                let s = lat_rad.sin() as f32;
+                let t_mean = 27.5 - 39.0 * s * s - if elev > 0.0 { elev * 6.5 } else { 0.0 };
+                let lat_deg = lat_rad.to_degrees().abs() as f32;
+                let itcz = (-((lat_deg / 14.0).powi(2))).exp();
+                let sub_dry = 0.55 * (-(((lat_deg - 26.0) / 9.0).powi(2))).exp();
+                let storms = 0.50 * (-(((lat_deg - 52.0) / 14.0).powi(2))).exp();
+                let precip = ((0.55 + itcz + storms - sub_dry).max(0.08) * 1400.0).clamp(40.0, 3200.0);
+                let ai = precip / (58.93 * t_mean.clamp(0.0, 30.0)).max(120.0);
+                let biome = if elev <= 0.0 {
+                    if t_mean < -1.8 {
+                        BiomeId::SeaIce
+                    } else if t_mean >= 21.0 {
+                        BiomeId::WarmOcean
+                    } else if t_mean < 6.5 {
+                        BiomeId::ColdOcean
+                    } else {
+                        BiomeId::TemperateOcean
+                    }
+                } else if t_mean < -10.0 || elev > 4.6 {
+                    BiomeId::Glacier
+                } else if t_mean < -2.0 {
+                    BiomeId::Tundra
+                } else if ai < 0.24 {
+                    if t_mean >= 12.0 {
+                        BiomeId::HotDesert
+                    } else {
+                        BiomeId::ColdDesert
+                    }
+                } else if ai < 0.48 {
+                    BiomeId::Steppe
+                } else if ai < 0.88 {
+                    BiomeId::Grassland
+                } else if t_mean >= 20.0 {
+                    BiomeId::TropicalRainforest
+                } else if t_mean >= 4.5 {
+                    BiomeId::TemperateBroadleafForest
                 } else {
-                    east
+                    BiomeId::BorealTaiga
                 };
 
-                let mut moisture = 0.28_f32;
-                let mut prev_h = elev;
-                for s in 1..=6 {
-                    let up_dir = (dir + wind_from * (s as f64 * 0.036)).normalize();
-                    let up_h = sample_height_nearest(heights_km, h_res, up_dir);
-                    if up_h <= 0.0 {
-                        moisture += 0.17 * (1.0 - s as f32 * 0.08);
-                    } else if up_h > 1.15 && prev_h < up_h {
-                        moisture *= 0.72;
-                    }
-                    if s == 1 && up_h <= 0.2 && elev > 0.3 {
-                        moisture += 0.24;
-                    }
-                    prev_h = up_h;
-                }
+                c_out.push((((t_mean + 50.0) / 100.0).clamp(0.0, 1.0) * 255.0) as u8);
+                c_out.push(((precip / 3500.0).clamp(0.0, 1.0) * 255.0) as u8);
+                c_out.push(128);
+                c_out.push(((ai / 3.0).clamp(0.0, 1.0) * 255.0) as u8);
 
-                // Equatorial ITCZ & mid-latitude storm belts vs subtropical dry belt
-                let itcz = (-((lat / 0.24) * (lat / 0.24))).exp() as f32 * 0.38;
-                let storms = (-(((abs_lat - 0.85) / 0.28) * ((abs_lat - 0.85) / 0.28))).exp() as f32 * 0.30;
-                let sub_dry = (-(((abs_lat - 0.44) / 0.16) * ((abs_lat - 0.44) / 0.16))).exp() as f32 * 0.28;
-                let spatial = ((dir.x * 7.3 + dir.z * 5.9).sin() * (dir.y * 6.1).cos()) as f32 * 0.10;
-                moisture = (moisture + itcz + storms - sub_dry + spatial).clamp(0.0, 1.3);
-
-                let snow_w = (smoothstep_f32(-4.0, -14.0, t_c) * smoothstep_f32(0.15, 0.45, moisture))
-                    .max(smoothstep_f32(-13.0, -21.0, t_c));
-                let desert_w = smoothstep_f32(0.36, 0.16, moisture)
-                    * smoothstep_f32(4.0, 14.0, t_c)
-                    * (1.0 - snow_w);
-                let forest_w = smoothstep_f32(0.42, 0.70, moisture)
-                    * smoothstep_f32(-5.0, 4.0, t_c)
-                    * smoothstep_f32(3.4, 1.5, elev)
-                    * (1.0 - desert_w)
-                    * (1.0 - snow_w);
-                let lush_w = smoothstep_f32(0.22, 0.56, moisture) * smoothstep_f32(-4.0, 5.0, t_c);
-
-                let o = (f_idx * macro_res * macro_res + y * macro_res + x) * 4;
-                out[o] = (forest_w.clamp(0.0, 1.0) * 255.0) as u8;
-                out[o + 1] = (desert_w.clamp(0.0, 1.0) * 255.0) as u8;
-                out[o + 2] = (snow_w.clamp(0.0, 1.0) * 255.0) as u8;
-                out[o + 3] = (lush_w.clamp(0.0, 1.0) * 255.0) as u8;
+                b_out.push(biome.id_u8());
+                b_out.push(128);
+                b_out.push(128);
+                b_out.push((((t_mean + 45.0) / 90.0).clamp(0.0, 1.0) * 255.0) as u8);
             }
         }
     }
-    out
+    (c_out, b_out)
 }
 
 fn create_rgba8_cube(

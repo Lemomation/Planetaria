@@ -1,8 +1,12 @@
+pub mod climate;
 pub mod noise;
 pub mod sim;
 pub mod storage;
 pub mod timeline;
 
+pub use climate::{
+    classify_biome, BiomeId, ClimateCell, ClimateEngine, ClimateField, ClimateParams,
+};
 pub use sim::{
     lat_lon_to_sphere, sector_cols_for_band, sector_lat_lon_bounds, BoundaryKind, CrustType,
     DirtyFaceRects, LakeBasin, RiverPath, TectonicCell, TectonicPlate, TectonicWorld,

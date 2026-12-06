@@ -760,24 +760,32 @@ impl ClimateEngine {
             }
         }
 
+        let halo_passes = ((340.0 / cell_km).round() as usize).clamp(1, 4);
+        let halo_ctr = if cell_km > 260.0 { 0.68 } else { 0.48 };
         let mut riparian_halo = water_flows.clone();
-        for _ in 0..3 {
-            riparian_halo = TectonicWorld::diffuse_scalar_field(&riparian_halo, &dirs, res, 0.45);
+        for _ in 0..halo_passes {
+            riparian_halo =
+                TectonicWorld::diffuse_scalar_field(&riparian_halo, &dirs, res, halo_ctr);
         }
         let mut mountain_halo: Vec<f32> = elevs
             .iter()
             .map(|&e| if e > 0.9 { ((e - 0.9) / 2.2).clamp(0.0, 1.0) } else { 0.0 })
             .collect();
-        for _ in 0..4 {
-            mountain_halo = TectonicWorld::diffuse_scalar_field(&mountain_halo, &dirs, res, 0.50);
+        for _ in 0..halo_passes {
+            mountain_halo =
+                TectonicWorld::diffuse_scalar_field(&mountain_halo, &dirs, res, halo_ctr);
         }
 
-        let mut hydro_moist = vec![0.0f32; total];
+        let mut lake_river_moist = vec![0.0f32; total];
+        let mut mtn_moist = vec![0.0f32; total];
         for i in 0..total {
             if elevs[i] > 0.0 {
                 let rip = (riparian_halo[i] * 2.1).clamp(0.0, 1.0);
-                let mtn = (mountain_halo[i] * 1.35 * (1.0 - ((elevs[i] - 2.6).max(0.0) / 3.0).min(0.6))).clamp(0.0, 0.85);
-                hydro_moist[i] = (lake_halo[i] * 0.95 + rip * 0.65 + mtn * 0.58).clamp(0.0, 1.2);
+                let mtn = (mountain_halo[i] * 1.25
+                    * (1.0 - ((elevs[i] - 2.6).max(0.0) / 3.0).min(0.6)))
+                .clamp(0.0, 0.85);
+                lake_river_moist[i] = (lake_halo[i] * 0.95 + rip * 0.65).clamp(0.0, 1.15);
+                mtn_moist[i] = mtn * 0.55;
             }
         }
 
@@ -785,6 +793,7 @@ impl ClimateEngine {
         let mut moisture = vec![0.52f32; total];
         let mut lifted = vec![0.0f32; total];
         let mut raw_precip = vec![0.0f32; total];
+        let mut lee_shadow = vec![0.0f32; total];
 
         for i in 0..total {
             if elevs[i] <= 0.0 {
@@ -823,28 +832,33 @@ impl ClimateEngine {
                     let evap_rate = (0.16 + 0.22 * ramp_up(-5.0, 28.0, sst)) * cur_mod;
                     moisture[i] = m_up + (target_m - m_up) * (evap_rate * (cell_km / 110.0)).clamp(0.06, 0.78);
                     lifted[i] = 0.0;
+                    lee_shadow[i] = 0.0;
                     raw_precip[i] = moisture[i];
                 } else {
-                    // Windward orographic lifting precipitates heavily while leeward descent preserves realistic rain shadow
+                    // Windward orographic lifting wrings out heavy rain; leeward descent leaves dry rain shadow
                     let rise_km = (e - l_up).max(0.0);
-                    let new_lifted = e.max(l_up - 0.014 * cell_km);
+                    let new_lifted = e.max(l_up - 0.0022 * cell_km);
                     lifted[i] = new_lifted;
 
-                    let oro_frac = (rise_km * 0.42 * (-e / 4.8).exp()).clamp(0.0, 0.44);
+                    let oro_frac = (rise_km * 0.52 * (-e / 4.8).exp()).clamp(0.0, 0.68);
                     let base_frac = (0.040 * (cell_km / 110.0)).clamp(0.015, 0.13);
                     let rain_out = m_up * (base_frac + oro_frac);
 
-                    // Leeward rain shadow attenuation behind tall (> 1.4 km) ridges, damped near lakes/rivers
-                    let lee_drop = ((l_up - e - 0.35).max(0.0) / 2.2).clamp(0.0, 0.68)
-                        * (1.0 - (hydro_moist[i] * 0.75).clamp(0.0, 0.80));
-                    let oro_piedmont = hydro_moist[i] * 0.32;
-                    raw_precip[i] = (m_up * 0.58 * (1.0 - lee_drop * 0.55) + rain_out * 4.5 + oro_piedmont).max(0.04);
+                    let lee_drop = ((l_up - e - 0.25).max(0.0) / 1.8).clamp(0.0, 0.85);
+                    lee_shadow[i] = lee_drop;
+                    let lr_hyd = lake_river_moist[i];
+                    let local_hyd = (lr_hyd + mtn_moist[i] * (1.0 - lee_drop * 0.85)).clamp(0.0, 1.2);
 
-                    // Continental evapotranspiration + lake/river vapor recharge recycles boundary-layer moisture
-                    let recycle = 0.036 * ramp_up(0.0, 22.0, temp_mean[i]);
-                    let local_evap = hydro_moist[i] * 0.12;
-                    moisture[i] = (m_up - rain_out + recycle * (0.55 - m_up).max(0.0) + local_evap * (0.85 - m_up).max(0.0))
-                        .clamp(0.06, 1.50);
+                    raw_precip[i] = (m_up * 0.52 * (1.0 - lee_drop * 0.70 * (1.0 - lr_hyd * 0.65))
+                        + rain_out * 4.8
+                        + local_hyd * 0.28)
+                        .max(0.03);
+
+                    // Continental evapotranspiration (suppressed in dry subsiding Föhn rain shadows) + lake/river recharge
+                    let recycle = 0.032 * ramp_up(0.0, 22.0, temp_mean[i]) * (1.0 - lee_drop * 0.78);
+                    let local_evap = lr_hyd * 0.12;
+                    moisture[i] = (m_up - rain_out + recycle * (0.50 - m_up).max(0.0) + local_evap * (0.85 - m_up).max(0.0))
+                        .clamp(0.04, 1.50);
                 }
             }
         }
@@ -852,7 +866,7 @@ impl ClimateEngine {
         // Combine advected moisture with Rossby-perturbed Hadley/Ferrel convergence & warm/cold current asymmetry
         let moist_scale = base_params.moisture_scale.clamp(0.1, 2.5);
         let sea_mask: Vec<f32> = elevs.iter().map(|&e| if e <= 0.0 { 1.0 } else { 0.0 }).collect();
-        let cur_blur = TectonicWorld::diffuse_scalar_field(&ocean_anom, &dirs, res, 0.55);
+        let cur_blur = TectonicWorld::diffuse_scalar_field(ocean_anom, &dirs, res, 0.55);
         let sea_blur = TectonicWorld::diffuse_scalar_field(&sea_mask, &dirs, res, 0.55);
 
         let mut precip_mm = vec![0.0f32; total];
@@ -882,7 +896,7 @@ impl ClimateEngine {
             let storms = (-(((a - storm_lat) / 14.5).powi(2))).exp() * 0.65;
 
             // Subtropical desert drying concentrates on western coasts (cold currents) and leeward interiors;
-            // warm eastern continental margins, lakes & snowmelt piedmonts suppress subtropical drought!
+            // warm eastern continental margins, lakes & windward piedmonts suppress subtropical drought!
             let sub_high_lat = (hadley_edge_deg - 4.0).max(14.0);
             let west_interior_bias = (0.28
                 + 0.36 * ramp_up(450.0, 1450.0, coast_km[i])
@@ -890,7 +904,9 @@ impl ClimateEngine {
                 + 0.75 * (-local_cur).max(0.0)
                 - 0.85 * local_cur.max(0.0))
             .clamp(0.06, 1.30);
-            let wet_shield = (1.0 - hydro_moist[i] * 0.72).clamp(0.18, 1.0);
+            let hydro_eff =
+                (lake_river_moist[i] + mtn_moist[i] * (1.0 - lee_shadow[i] * 0.82)).clamp(0.0, 1.2);
+            let wet_shield = (1.0 - hydro_eff * 0.72).clamp(0.18, 1.0);
             let sub_dry =
                 0.44 * west_interior_bias * wet_shield * (-(((a - sub_high_lat) / 8.5).powi(2))).exp();
             let polar_dry = 0.28 * ramp_up(66.0, 88.0, a);
@@ -910,7 +926,7 @@ impl ClimateEngine {
             // Convert dimensionless moisture-convergence product to realistic mm/yr + lake/mountain hydration
             let base_mm =
                 raw_precip[i] * dyn_factor * cur_rain_mod * var_n * moist_scale * 1550.0 * cells[i].precip_scale;
-            let local_boost_mm = hydro_moist[i] * 420.0 * moist_scale * cells[i].precip_scale;
+            let local_boost_mm = hydro_eff * 420.0 * moist_scale * cells[i].precip_scale;
             let p_mm = (base_mm + local_boost_mm).clamp(20.0, 4800.0);
             precip_mm[i] = p_mm;
 
@@ -1463,6 +1479,11 @@ mod tests {
                 }
             }
         }
+        world.lakes.clear();
+        world.rivers.clear();
+        for c in &mut world.cells {
+            c.water_flow = 0.0;
+        }
         world.recompute_climate();
         let windward = world.sample_climate(DVec3::new(-0.22, 0.70, 0.68).normalize());
         let leeward = world.sample_climate(DVec3::new(0.22, 0.70, 0.68).normalize());
@@ -1518,6 +1539,11 @@ mod tests {
                 }
             }
         }
+        world.lakes.clear();
+        world.rivers.clear();
+        for c in &mut world.cells {
+            c.water_flow = 0.0;
+        }
         world.recompute_climate();
         let np = world.sample_climate(DVec3::Y);
         let sp = world.sample_climate(DVec3::NEG_Y);
@@ -1566,6 +1592,10 @@ mod tests {
             }
         }
         world.lakes.clear();
+        world.rivers.clear();
+        for c in &mut world.cells {
+            c.water_flow = 0.0;
+        }
         world.recompute_climate();
         let before_rain = world.sample_climate(target_dir).precip_mm;
         world.lakes.push(crate::sim::LakeBasin {

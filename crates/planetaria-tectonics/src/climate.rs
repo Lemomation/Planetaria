@@ -600,7 +600,7 @@ impl ClimateEngine {
 
         for i in 0..total {
             let e = elevs[i];
-            let lat_deg = dirs[i].y.clamp(-1.0, 1.0).asin().to_degrees();
+            let lat_deg = dirs[i].y.clamp(-1.0, 1.0).asin().to_degrees() as f32;
             let abs_lat = lat_deg.abs();
             let is_land = e > 0.0;
 
@@ -636,7 +636,7 @@ impl ClimateEngine {
         let mut wind_north = vec![0.0f32; total];
 
         for i in 0..total {
-            let lat_deg = dirs[i].y.clamp(-1.0, 1.0).asin().to_degrees();
+            let lat_deg = dirs[i].y.clamp(-1.0, 1.0).asin().to_degrees() as f32;
             let abs_lat = lat_deg.abs();
             let hemi = if lat_deg >= 0.0 { 1.0_f32 } else { -1.0_f32 };
 

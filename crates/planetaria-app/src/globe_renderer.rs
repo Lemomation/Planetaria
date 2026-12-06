@@ -2106,7 +2106,6 @@ impl StreamedGlobeRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn build_uniforms(
         &self,
         cam: &GlobeCamera,
@@ -2255,7 +2254,6 @@ impl StreamedGlobeRenderer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     pub fn render_frame(
         &mut self,

@@ -2,7 +2,6 @@ use crate::noise::fbm_3d;
 use crate::sim::TectonicWorld;
 use glam::DVec3;
 use planetaria_core::{face_uv_to_sphere, CubeFace, PlanetArchetype, TectonicRegime};
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -312,7 +311,6 @@ fn saturation_vapor_hpa(temp_c: f32) -> f32 {
 
 /// Classifies a single cell into its physical `BiomeId` from local climate + topography + hydrology.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub fn classify_biome(
     elev_km: f32,
     temp_mean_c: f32,
@@ -357,11 +355,11 @@ pub fn classify_biome(
         return BiomeId::Tundra;
     }
 
-    // Wetlands / Swamps: flat lowlands with heavy river flow or super-humid runoff
+    // Wetlands / Swamps: flat lowlands with heavy river flow or waterlogged floodplains
     let is_flat = slope < 0.045 && elev_km < 0.45;
     if is_flat
         && ((water_flow >= 0.42 && aridity_index >= 0.55)
-            || (aridity_index >= 1.75 && elev_km < 0.18 && temp_mean_c > 4.0))
+            || (water_flow >= 0.22 && aridity_index >= 1.75 && elev_km < 0.16 && temp_mean_c > 4.0))
     {
         return BiomeId::Swamp;
     }
@@ -522,54 +520,71 @@ impl ClimateEngine {
         let (ocean_anom, summer_dry, circumpolar_ice_isolation) =
             solve_ocean_gyres(&dirs, &elevs, res, radius_km as f32, hadley_edge_deg, polar_edge_deg);
 
-        // 3. Coupled 2D Spherical Budyko-Sellers Energy Balance Model (EBM)
+        // 3. Coupled 2D Spherical Budyko-Sellers Energy Balance Model (EBM) on grid-independent 24x24x6 cube
         let tilt_rad = (base_params.axial_tilt_deg.clamp(0.0, 45.0) as f64).to_radians();
         let solar_rel = base_params.solar_flux_rel.clamp(0.4, 2.0) as f64;
-        let mut insol_ann = vec![0.0f32; total];
         let mut insol_warm = vec![0.0f32; total];
         let mut insol_cold = vec![0.0f32; total];
-        let mut t_sea_c = vec![0.0f32; total];
-        let mut albedo = vec![0.20f32; total];
-
         for i in 0..total {
             let lat_rad = dirs[i].y.clamp(-1.0, 1.0).asin();
-            let (qa, qw, qc) = seasonal_insolation(lat_rad, tilt_rad, solar_rel);
-            insol_ann[i] = qa;
+            let (_qa, qw, qc) = seasonal_insolation(lat_rad, tilt_rad, solar_rel);
             insol_warm[i] = qw;
             insol_cold[i] = qc;
-            // Warm start near empirical Budyko zonal equilibrium
-            let s = lat_rad.sin() as f32;
-            t_sea_c[i] = 27.5 - 39.0 * s * s + delta_gh * 0.45;
         }
 
-        // Precompute 4-neighbor indices for fast spherical EBM diffusion
-        let nbrs4 = TectonicWorld::build_neighbor_table(&dirs, res);
+        let ebm_res = 24usize;
+        let ebm_total = 6 * ebm_res * ebm_res;
+        let mut ebm_dirs = Vec::with_capacity(ebm_total);
+        let mut ebm_insol = Vec::with_capacity(ebm_total);
+        let mut ebm_elev = Vec::with_capacity(ebm_total);
+        let mut t_ebm = Vec::with_capacity(ebm_total);
+        let mut ebm_albedo = vec![0.30f32; ebm_total];
+
+        for face in CubeFace::ALL {
+            for y in 0..ebm_res {
+                let v = (y as f64 + 0.5) / ebm_res as f64 * 2.0 - 1.0;
+                for x in 0..ebm_res {
+                    let u = (x as f64 + 0.5) / ebm_res as f64 * 2.0 - 1.0;
+                    let dir = face_uv_to_sphere(face, u, v);
+                    let lat_rad = dir.y.clamp(-1.0, 1.0).asin();
+                    let (qa, _, _) = seasonal_insolation(lat_rad, tilt_rad, solar_rel);
+                    let fi = TectonicWorld::dir_to_cell_index(dir, res);
+                    let s = lat_rad.sin() as f32;
+                    ebm_dirs.push(dir);
+                    ebm_insol.push(qa);
+                    ebm_elev.push(elevs[fi]);
+                    t_ebm.push(27.5 - 39.0 * s * s + delta_gh * 0.45);
+                }
+            }
+        }
+
+        let ebm_nbrs = TectonicWorld::build_neighbor_table(&ebm_dirs, ebm_res);
         let a_rad = 203.3_f32;
         let b_rad = 2.09_f32;
+        // Physical spherical heat diffusion D_sph = 0.62 W/m^2/K -> k_diff = 1.0 * ebm_res^2
+        let k_base = (ebm_res * ebm_res) as f32;
 
-        for _iter in 0..22 {
-            for i in 0..total {
-                let t_eff = t_sea_c[i] - if elevs[i] > 0.0 { elevs[i] * 6.5 } else { 0.0 };
-                let base_a = if elevs[i] <= 0.0 {
-                    if t_eff < -2.0 {
-                        0.54
+        for _outer in 0..16 {
+            for i in 0..ebm_total {
+                let t_eff = t_ebm[i] - if ebm_elev[i] > 0.0 { ebm_elev[i] * 6.5 } else { 0.0 };
+                // TOA planetary albedo (surface + cloud fraction) matching Earth ~0.30 mean
+                ebm_albedo[i] = if ebm_elev[i] <= 0.0 {
+                    if t_eff < -1.8 {
+                        0.58
                     } else {
-                        0.09
+                        0.27
                     }
                 } else if t_eff < -2.5 {
-                    0.58
+                    0.62
                 } else {
-                    0.22
+                    0.33
                 };
-                albedo[i] = base_a;
             }
 
-            let prev = t_sea_c.clone();
-            t_sea_c
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(i, t_out)| {
-                    let lat_rad = dirs[i].y.clamp(-1.0, 1.0).asin();
+            // Unconditionally stable implicit-center SOR sweeps across the coarse sphere
+            for _inner in 0..16 {
+                for i in 0..ebm_total {
+                    let lat_rad = ebm_dirs[i].y.clamp(-1.0, 1.0).asin();
                     let hemi_iso = if lat_rad >= 0.0 {
                         circumpolar_ice_isolation.0
                     } else {
@@ -580,17 +595,22 @@ impl ClimateEngine {
                     } else {
                         1.0
                     };
+                    let k_diff = k_base * iso_damp;
                     let avg_nbr = 0.25
-                        * (prev[nbrs4[i][0]]
-                            + prev[nbrs4[i][1]]
-                            + prev[nbrs4[i][2]]
-                            + prev[nbrs4[i][3]]);
-                    // Diffusive atmospheric + oceanic heat transport (reduced across open polar gateways)
-                    let transport = 3.8 * iso_damp * (avg_nbr - prev[i]);
-                    let absorbed = insol_ann[i] * (1.0 - albedo[i]);
-                    let t_eq = (absorbed - a_rad + delta_gh + transport * b_rad) / b_rad;
-                    *t_out = prev[i] + 0.45 * (t_eq - prev[i]);
-                });
+                        * (t_ebm[ebm_nbrs[i][0]]
+                            + t_ebm[ebm_nbrs[i][1]]
+                            + t_ebm[ebm_nbrs[i][2]]
+                            + t_ebm[ebm_nbrs[i][3]]);
+                    let absorbed = ebm_insol[i] * (1.0 - ebm_albedo[i]);
+                    let t_target = (absorbed - a_rad + delta_gh + k_diff * avg_nbr) / (b_rad + k_diff);
+                    t_ebm[i] = (t_ebm[i] + 1.45 * (t_target - t_ebm[i])).clamp(-95.0, 75.0);
+                }
+            }
+        }
+
+        let mut t_sea_c = Vec::with_capacity(total);
+        for &dir in &dirs {
+            t_sea_c.push(TectonicWorld::catmull_sample_field(&t_ebm, ebm_res, dir));
         }
 
         // Apply elevation lapse rate, ocean current thermal anomalies, and seasonal continental swing

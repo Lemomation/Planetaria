@@ -458,6 +458,99 @@ fn sample_carto_elevation(dir: vec3<f32>, px_km: f32, stress_pos: f32) -> f32 {
     return base_h + (coast_fret + crag) * detail_str;
 }
 
+fn land_color(h: f32, slope: f32, arch: f32) -> vec3<f32> {
+    if arch > 4.5 {
+        let t = clamp(h * 0.5 + 0.5, 0.0, 1.0);
+        return vec3<f32>(0.56 + 0.34 * t, 0.40 + 0.38 * t, 0.25 + 0.30 * t);
+    }
+    if arch > 1.5 && arch < 2.5 {
+        let t = clamp(h / 6.0, 0.0, 1.0);
+        return mix(vec3<f32>(0.36, 0.14, 0.07), vec3<f32>(0.76, 0.36, 0.18), t);
+    }
+    if arch > 3.5 && arch < 4.5 {
+        let t = clamp(h / 5.0, 0.0, 1.0);
+        return mix(vec3<f32>(0.42, 0.62, 0.80), vec3<f32>(0.90, 0.94, 0.98), t);
+    }
+
+    let e = clamp(h / 7.5, 0.0, 1.0);
+    let l0 = vec3<f32>(0.863, 0.723, 0.352); // #efdca0 warm sandy coast
+    let l1 = vec3<f32>(0.292, 0.578, 0.144); // #93c86b bright coastal green
+    let l2 = vec3<f32>(0.212, 0.497, 0.114); // #7fbb5f lush lowland
+    let l3 = vec3<f32>(0.381, 0.552, 0.144); // #a6c46a chartreuse midland
+    let l4 = vec3<f32>(0.638, 0.552, 0.202); // #d1c47c golden plateau
+    let l5 = vec3<f32>(0.552, 0.323, 0.122); // #c49a62 warm ochre hills
+    let l6 = vec3<f32>(0.332, 0.181, 0.093); // #9c7656 mountain brown
+    let l7 = vec3<f32>(0.694, 0.651, 0.624); // #d9d3cf alpine grey
+    let l8 = vec3<f32>(1.000, 1.000, 1.000); // #ffffff snow crest
+
+    var col = l0;
+    if e < 0.008 {
+        col = mix(l0, l1, e / 0.008);
+    } else if e < 0.065 {
+        col = mix(l1, l2, (e - 0.008) / 0.057);
+    } else if e < 0.170 {
+        col = mix(l2, l3, (e - 0.065) / 0.105);
+    } else if e < 0.300 {
+        col = mix(l3, l4, (e - 0.170) / 0.130);
+    } else if e < 0.450 {
+        col = mix(l4, l5, (e - 0.300) / 0.150);
+    } else if e < 0.620 {
+        col = mix(l5, l6, (e - 0.450) / 0.170);
+    } else if e < 0.780 {
+        col = mix(l6, l7, (e - 0.620) / 0.160);
+    } else {
+        col = mix(l7, l8, (e - 0.780) / 0.220);
+    }
+
+    if slope > 0.075 {
+        let rock_w = clamp((slope - 0.075) / 0.16, 0.0, 0.58);
+        col = mix(col, vec3<f32>(0.340, 0.285, 0.245), rock_w);
+    }
+    return col;
+}
+
+// 3D painted tree-crown stipple for Loremapper-style textured forest canopies
+fn trees_3d(
+    p: vec3<f32>,
+    density: f32,
+    fbase: vec3<f32>,
+    east: vec3<f32>,
+    north: vec3<f32>,
+) -> vec4<f32> {
+    let base_c = vec3<i32>(floor(p - vec3<f32>(0.5)));
+    var best_y: f32 = -1e9;
+    var best = vec4<f32>(0.0);
+    for (var dz: i32 = 0; dz < 2; dz = dz + 1) {
+        for (var dy: i32 = 0; dy < 2; dy = dy + 1) {
+            for (var dx: i32 = 0; dx < 2; dx = dx + 1) {
+                let cell = base_c + vec3<i32>(dx, dy, dz);
+                let h3 = hash3_vec(cell, 409u);
+                if h3.z > density {
+                    continue;
+                }
+                let ctr = vec3<f32>(cell) + vec3<f32>(0.22) + h3 * 0.56;
+                let r = 0.48 + 0.15 * h3.x;
+                let dp = p - ctr;
+                let dist = length(dp) / r;
+                if dist < 1.0 {
+                    let depth_key = -dot(ctr, north);
+                    if depth_key > best_y {
+                        best_y = depth_key;
+                        let sx = dot(dp, east) / r;
+                        let sy = dot(dp, north) / r;
+                        let lit = clamp(1.0 - length(vec2<f32>(sx + 0.28, sy - 0.32)) / 1.45, 0.0, 1.0);
+                        var col = fbase * (0.64 + 0.68 * lit) * (0.88 + 0.20 * h3.y);
+                        let rim = smoothstep(0.68, 0.96, dist);
+                        col = mix(col, fbase * 0.34, rim * 0.85);
+                        best = vec4<f32>(col, 1.0 - smoothstep(0.90, 1.0, dist));
+                    }
+                }
+            }
+        }
+    }
+    return best;
+}
+
 // Distinct linear RGB colors per physical BiomeId (0..13 land, 14..17 ocean)
 fn biome_base_color(id: i32, h: f32) -> vec3<f32> {
     if id == 0 {

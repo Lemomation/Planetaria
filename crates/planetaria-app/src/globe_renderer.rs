@@ -3,7 +3,9 @@ use eframe::egui;
 use eframe::egui_wgpu::wgpu::util::DeviceExt;
 use eframe::egui_wgpu::{self, wgpu};
 use glam::{DVec3, Mat4, Vec3};
-use planetaria_core::{face_uv_to_sphere, CubeFace, PlanetArchetype, TileId};
+use planetaria_core::{
+    face_uv_to_sphere, sphere_to_face_uv, CubeFace, PlanetArchetype, TileId,
+};
 use planetaria_tectonics::{
     DirtyFaceRects, TectonicWorld, LOCAL_SECTOR_LOD, LOCAL_SECTOR_RES, SECTOR_LAT_BANDS,
 };
@@ -85,6 +87,7 @@ struct Uniforms {
 @group(0) @binding(3) var meta_sampler: sampler;
 @group(0) @binding(4) var detail_lut: texture_2d<u32>;
 @group(0) @binding(5) var detail_atlas: texture_2d_array<f32>;
+@group(0) @binding(6) var climate_cube: texture_2d_array<f32>;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -281,7 +284,7 @@ fn sample_detail_delta(dir_in: vec3<f32>) -> f32 {
     return mix(mix(s00, s10, fpx), mix(s01, s11, fpx), fpy);
 }
 
-fn hash3(ip: vec3<i32>, seed_offset: u32) -> f32 {
+fn hash_u32(ip: vec3<i32>, seed_offset: u32) -> u32 {
     var n = bitcast<u32>(ip.x) * 374761393u
         + bitcast<u32>(ip.y) * 668265263u
         + bitcast<u32>(ip.z) * 2147483647u
@@ -289,28 +292,92 @@ fn hash3(ip: vec3<i32>, seed_offset: u32) -> f32 {
         + seed_offset;
     n = (n ^ (n >> 13u)) * 1274126177u;
     n = n ^ (n >> 16u);
+    return n;
+}
+
+fn hash3(ip: vec3<i32>, seed_offset: u32) -> f32 {
+    let n = hash_u32(ip, seed_offset);
     return f32(n & 0x00ffffffu) * (1.0 / 16777215.0) * 2.0 - 1.0;
 }
 
+fn hash3_vec(ip: vec3<i32>, seed_offset: u32) -> vec3<f32> {
+    let x = hash_u32(ip, seed_offset);
+    let y = hash_u32(ip, seed_offset + 17u);
+    let z = hash_u32(ip, seed_offset + 37u);
+    return vec3<f32>(
+        f32(x & 0xffffu) * (1.0 / 65535.0),
+        f32(y & 0xffffu) * (1.0 / 65535.0),
+        f32(z & 0xffffu) * (1.0 / 65535.0),
+    );
+}
+
+fn grad3(ip: vec3<i32>, seed_offset: u32) -> vec3<f32> {
+    let n = hash_u32(ip, seed_offset);
+    let gx = select(-1.0, 1.0, (n & 1u) == 0u);
+    let gy = select(-1.0, 1.0, (n & 2u) == 0u);
+    let gz = select(-1.0, 1.0, (n & 4u) == 0u);
+    let sel = (n >> 3u) % 3u;
+    if sel == 0u {
+        return vec3<f32>(gx, gy, 0.0);
+    }
+    if sel == 1u {
+        return vec3<f32>(gx, 0.0, gz);
+    }
+    return vec3<f32>(0.0, gy, gz);
+}
+
+fn simplex_contrib(d: vec3<f32>, g: vec3<f32>) -> f32 {
+    let t = 0.6 - dot(d, d);
+    if t < 0.0 {
+        return 0.0;
+    }
+    let t2 = t * t;
+    return t2 * t2 * dot(g, d);
+}
+
+/// Isotropic 3D Simplex noise in [-1, 1] with zero cubic lattice artifacts.
 fn noise3(p: vec3<f32>, seed_offset: u32) -> f32 {
-    let ip = vec3<i32>(floor(p));
-    let f = p - vec3<f32>(ip);
-    let w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let F3 = 0.3333333333;
+    let G3 = 0.1666666667;
+    let s = (p.x + p.y + p.z) * F3;
+    let i = floor(p + vec3<f32>(s));
+    let t = (i.x + i.y + i.z) * G3;
+    let x0 = p - (i - vec3<f32>(t));
 
-    let c000 = hash3(ip + vec3<i32>(0, 0, 0), seed_offset);
-    let c100 = hash3(ip + vec3<i32>(1, 0, 0), seed_offset);
-    let c010 = hash3(ip + vec3<i32>(0, 1, 0), seed_offset);
-    let c110 = hash3(ip + vec3<i32>(1, 1, 0), seed_offset);
-    let c001 = hash3(ip + vec3<i32>(0, 0, 1), seed_offset);
-    let c101 = hash3(ip + vec3<i32>(1, 0, 1), seed_offset);
-    let c011 = hash3(ip + vec3<i32>(0, 1, 1), seed_offset);
-    let c111 = hash3(ip + vec3<i32>(1, 1, 1), seed_offset);
+    var i1 = vec3<i32>(0, 0, 0);
+    var i2 = vec3<i32>(0, 0, 0);
+    if x0.x >= x0.y {
+        if x0.y >= x0.z {
+            i1 = vec3<i32>(1, 0, 0);
+            i2 = vec3<i32>(1, 1, 0);
+        } else if x0.x >= x0.z {
+            i1 = vec3<i32>(1, 0, 0);
+            i2 = vec3<i32>(1, 0, 1);
+        } else {
+            i1 = vec3<i32>(0, 0, 1);
+            i2 = vec3<i32>(1, 0, 1);
+        }
+    } else if x0.y < x0.z {
+        i1 = vec3<i32>(0, 0, 1);
+        i2 = vec3<i32>(0, 1, 1);
+    } else if x0.x < x0.z {
+        i1 = vec3<i32>(0, 1, 0);
+        i2 = vec3<i32>(0, 1, 1);
+    } else {
+        i1 = vec3<i32>(0, 1, 0);
+        i2 = vec3<i32>(1, 1, 0);
+    }
 
-    let x00 = mix(c000, c100, w.x);
-    let x10 = mix(c010, c110, w.x);
-    let x01 = mix(c001, c101, w.x);
-    let x11 = mix(c011, c111, w.x);
-    return mix(mix(x00, x10, w.y), mix(x01, x11, w.y), w.z);
+    let x1 = x0 - vec3<f32>(i1) + vec3<f32>(G3);
+    let x2 = x0 - vec3<f32>(i2) + vec3<f32>(2.0 * G3);
+    let x3 = x0 - vec3<f32>(1.0 - 3.0 * G3);
+
+    let ii = vec3<i32>(i);
+    let n0 = simplex_contrib(x0, grad3(ii, seed_offset));
+    let n1 = simplex_contrib(x1, grad3(ii + i1, seed_offset));
+    let n2 = simplex_contrib(x2, grad3(ii + i2, seed_offset));
+    let n3 = simplex_contrib(x3, grad3(ii + vec3<i32>(1, 1, 1), seed_offset));
+    return clamp(32.0 * (n0 + n1 + n2 + n3), -1.0, 1.0);
 }
 
 fn fbm_carto(p: vec3<f32>, px_km: f32) -> f32 {
@@ -324,8 +391,8 @@ fn fbm_carto(p: vec3<f32>, px_km: f32) -> f32 {
             sum = sum + noise3(p * freq, u32(i * 101)) * amp * w;
             norm = norm + amp * w;
         }
-        freq = freq * 2.35;
-        amp = amp * 0.54;
+        freq = freq * 2.25;
+        amp = amp * 0.58;
     }
     return sum / max(norm, 1.0);
 }
@@ -345,7 +412,7 @@ fn ridged_carto(p: vec3<f32>, px_km: f32) -> f32 {
             sum = sum + n * amp * w;
             norm = norm + amp * w;
         }
-        freq = freq * 2.25;
+        freq = freq * 2.20;
         amp = amp * 0.52;
     }
     return sum / max(norm, 1.0);
@@ -359,84 +426,154 @@ fn sample_carto_elevation(dir: vec3<f32>, px_km: f32, stress_pos: f32) -> f32 {
     let base_h = sample_elevation(dir);
     let detail_str = u.render_opts.y;
     let arch = u.params.z;
-    if detail_str <= 0.01 || arch > 4.5 || base_h < -1.15 {
+    if detail_str <= 0.01 || arch > 4.5 || base_h < -0.95 {
         return base_h;
     }
-    // Domain-warped fractal micro-detail at pixel scale: razor-sharp fjords, islets & alpine ridges at any zoom!
+    // Pixel-scale Mandelbrot coastline & alpine ridge detail, zero-faded in deep sea
     let warp = vec3<f32>(
-        noise3(dir * 18.0, 31u),
-        noise3(dir * 18.0, 67u),
-        noise3(dir * 18.0, 97u),
-    ) * 0.012;
+        noise3(dir * 16.0, 31u),
+        noise3(dir * 16.0, 67u),
+        noise3(dir * 16.0, 97u),
+    ) * 0.011;
     let wp = dir + warp;
 
-    let coast_band = pow(clamp(1.0 - abs(base_h) / 0.85, 0.0, 1.0), 1.45);
-    let coast_fret = fbm_carto(wp * 44.0, px_km) * 0.34 * coast_band;
+    let coast_band = pow(clamp(1.0 - abs(base_h) / 0.72, 0.0, 1.0), 1.5);
+    let coast_fret = fbm_carto(wp * 42.0, px_km) * 0.28 * coast_band;
 
-    let upland_w = clamp((base_h - 0.18) / 1.35, 0.0, 1.0);
-    let ridge_v = ridged_carto(wp * 54.0, px_km);
-    let crag = (ridge_v - 0.38) * 0.52 * upland_w * (0.55 + stress_pos * 0.90);
+    let upland_w = clamp((base_h - 0.20) / 1.45, 0.0, 1.0);
+    let ridge_v = ridged_carto(wp * 52.0, px_km);
+    let crag = (ridge_v - 0.38) * 0.46 * upland_w * (0.50 + stress_pos * 0.90);
 
     return base_h + (coast_fret + crag) * detail_str;
 }
 
+// Loremapper Fantasy Atlas water ramp (linear RGB for Rgba8UnormSrgb target)
 fn ocean_color(h: f32) -> vec3<f32> {
-    if h > -0.36 {
-        let t = clamp(1.0 + h / 0.36, 0.0, 1.0);
-        return mix(vec3<f32>(0.107, 0.234, 0.275), vec3<f32>(0.223, 0.434, 0.428), t);
+    let depth = clamp(-h / 6.0, 0.0, 1.0);
+    let t = pow(depth, 0.55);
+    let c0 = vec3<f32>(0.347, 0.745, 0.823); // #9fe0ea bright coastal shallows
+    let c1 = vec3<f32>(0.147, 0.546, 0.723); // #6cc3dd turquoise shelf
+    let c2 = vec3<f32>(0.049, 0.332, 0.597); // #3f9ccb vibrant cerulean
+    let c3 = vec3<f32>(0.025, 0.188, 0.434); // #2c78b0 deep sapphire
+    let c4 = vec3<f32>(0.014, 0.109, 0.287); // #1f5d92 abyssal blue
+    if t < 0.06 {
+        return mix(c0, c1, t / 0.06);
     }
-    let t = clamp(1.0 + h / 6.2, 0.0, 1.0);
-    return mix(vec3<f32>(0.056, 0.125, 0.160), vec3<f32>(0.107, 0.234, 0.275), t);
+    if t < 0.25 {
+        return mix(c1, c2, (t - 0.06) / 0.19);
+    }
+    if t < 0.60 {
+        return mix(c2, c3, (t - 0.25) / 0.35);
+    }
+    return mix(c3, c4, (t - 0.60) / 0.40);
 }
 
+// Loremapper Fantasy Atlas land hypsometric ramp (linear RGB for Rgba8UnormSrgb target)
 fn land_color(h: f32, slope: f32, arch: f32) -> vec3<f32> {
     if arch > 4.5 {
-        // Gas giant fluid band palette
         let t = clamp(h * 0.5 + 0.5, 0.0, 1.0);
         return vec3<f32>(0.56 + 0.34 * t, 0.40 + 0.38 * t, 0.25 + 0.30 * t);
     }
     if arch > 1.5 && arch < 2.5 {
-        // SubEarth Mars-like cartographic ochre palette
         let t = clamp(h / 6.0, 0.0, 1.0);
-        return mix(vec3<f32>(0.36, 0.16, 0.09), vec3<f32>(0.68, 0.36, 0.22), t);
+        return mix(vec3<f32>(0.36, 0.14, 0.07), vec3<f32>(0.76, 0.36, 0.18), t);
     }
     if arch > 3.5 && arch < 4.5 {
-        // IceWorld palette
         let t = clamp(h / 5.0, 0.0, 1.0);
-        return mix(vec3<f32>(0.44, 0.58, 0.72), vec3<f32>(0.86, 0.91, 0.96), t);
+        return mix(vec3<f32>(0.42, 0.62, 0.80), vec3<f32>(0.90, 0.94, 0.98), t);
     }
 
-    // Loremapper-calibrated cartographic hypsometric palette (linear RGB for Rgba8UnormSrgb target)
-    var col = vec3<f32>(0.262, 0.356, 0.112);
-    if h < 0.65 {
-        let t = clamp(h / 0.65, 0.0, 1.0);
-        col = mix(vec3<f32>(0.255, 0.348, 0.110), vec3<f32>(0.535, 0.455, 0.175), t);
-    } else if h < 2.3 {
-        let t = clamp((h - 0.65) / 1.65, 0.0, 1.0);
-        col = mix(vec3<f32>(0.535, 0.455, 0.175), vec3<f32>(0.485, 0.305, 0.118), t);
-    } else if h < 4.4 {
-        let t = clamp((h - 2.3) / 2.1, 0.0, 1.0);
-        col = mix(vec3<f32>(0.485, 0.305, 0.118), vec3<f32>(0.275, 0.185, 0.120), t);
+    let e = clamp(h / 7.5, 0.0, 1.0);
+    let l0 = vec3<f32>(0.863, 0.723, 0.352); // #efdca0 warm sandy coast
+    let l1 = vec3<f32>(0.292, 0.578, 0.144); // #93c86b bright coastal green
+    let l2 = vec3<f32>(0.212, 0.497, 0.114); // #7fbb5f lush lowland
+    let l3 = vec3<f32>(0.381, 0.552, 0.144); // #a6c46a chartreuse midland
+    let l4 = vec3<f32>(0.638, 0.552, 0.202); // #d1c47c golden plateau
+    let l5 = vec3<f32>(0.552, 0.323, 0.122); // #c49a62 warm ochre hills
+    let l6 = vec3<f32>(0.332, 0.181, 0.093); // #9c7656 mountain brown
+    let l7 = vec3<f32>(0.694, 0.651, 0.624); // #d9d3cf alpine grey
+    let l8 = vec3<f32>(1.000, 1.000, 1.000); // #ffffff snow crest
+
+    var col = l0;
+    if e < 0.008 {
+        col = mix(l0, l1, e / 0.008);
+    } else if e < 0.065 {
+        col = mix(l1, l2, (e - 0.008) / 0.057);
+    } else if e < 0.170 {
+        col = mix(l2, l3, (e - 0.065) / 0.105);
+    } else if e < 0.300 {
+        col = mix(l3, l4, (e - 0.170) / 0.130);
+    } else if e < 0.450 {
+        col = mix(l4, l5, (e - 0.300) / 0.150);
+    } else if e < 0.620 {
+        col = mix(l5, l6, (e - 0.450) / 0.170);
+    } else if e < 0.780 {
+        col = mix(l6, l7, (e - 0.620) / 0.160);
     } else {
-        let t = clamp((h - 4.4) / 2.0, 0.0, 1.0);
-        col = mix(vec3<f32>(0.275, 0.185, 0.120), vec3<f32>(0.840, 0.815, 0.738), t);
+        col = mix(l7, l8, (e - 0.780) / 0.220);
     }
 
-    if slope > 0.055 {
-        let rock_w = clamp((slope - 0.055) / 0.15, 0.0, 0.52);
-        col = mix(col, vec3<f32>(0.240, 0.172, 0.122), rock_w);
+    if slope > 0.075 {
+        let rock_w = clamp((slope - 0.075) / 0.16, 0.0, 0.58);
+        col = mix(col, vec3<f32>(0.340, 0.285, 0.245), rock_w);
     }
     return col;
+}
+
+// 3D painted tree-crown stipple for Loremapper-style textured forest canopies
+fn trees_3d(
+    p: vec3<f32>,
+    density: f32,
+    fbase: vec3<f32>,
+    east: vec3<f32>,
+    north: vec3<f32>,
+) -> vec4<f32> {
+    let base_c = vec3<i32>(floor(p - vec3<f32>(0.5)));
+    var best_y: f32 = -1e9;
+    var best = vec4<f32>(0.0);
+    for (var dz: i32 = 0; dz < 2; dz = dz + 1) {
+        for (var dy: i32 = 0; dy < 2; dy = dy + 1) {
+            for (var dx: i32 = 0; dx < 2; dx = dx + 1) {
+                let cell = base_c + vec3<i32>(dx, dy, dz);
+                let h3 = hash3_vec(cell, 409u);
+                if h3.z > density {
+                    continue;
+                }
+                let ctr = vec3<f32>(cell) + vec3<f32>(0.22) + h3 * 0.56;
+                let r = 0.48 + 0.15 * h3.x;
+                let dp = p - ctr;
+                let dist = length(dp) / r;
+                if dist < 1.0 {
+                    let depth_key = -dot(ctr, north);
+                    if depth_key > best_y {
+                        best_y = depth_key;
+                        let sx = dot(dp, east) / r;
+                        let sy = dot(dp, north) / r;
+                        let lit = clamp(1.0 - length(vec2<f32>(sx + 0.28, sy - 0.32)) / 1.45, 0.0, 1.0);
+                        var col = fbase * (0.64 + 0.68 * lit) * (0.88 + 0.20 * h3.y);
+                        let rim = smoothstep(0.68, 0.96, dist);
+                        col = mix(col, fbase * 0.34, rim * 0.85);
+                        best = vec4<f32>(col, 1.0 - smoothstep(0.90, 1.0, dist));
+                    }
+                }
+            }
+        }
+    }
+    return best;
 }
 
 @fragment
 fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
     let dir = normalize(in.world_pos);
     let dir_fw = length(fwidth(dir));
-    let px_km = max(dir_fw * max(u.render_opts.x, 500.0), 0.12);
+    let radius_km = max(u.render_opts.x, 500.0);
+    let px_km = max(dir_fw * radius_km, 0.10);
 
     let fuv = sphere_to_face_uv(dir);
-    let meta_sample = textureSample(meta_cube, meta_sampler, fuv.xy * 0.5 + vec2<f32>(0.5), i32(round(fuv.z)));
+    let face_uv01 = fuv.xy * 0.5 + vec2<f32>(0.5);
+    let face_idx = i32(round(fuv.z));
+    let meta_sample = textureSample(meta_cube, meta_sampler, face_uv01, face_idx);
+    let clim_sample = textureSample(climate_cube, meta_sampler, face_uv01, face_idx);
     let stress_val = meta_sample.a * 2.0 - 1.0;
 
     let h = sample_carto_elevation(dir, px_km, max(stress_val, 0.0));
@@ -468,17 +605,24 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(clamp(c * rim, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }
 
-    // Crisp per-pixel NW finite-difference relief hillshade in 2D cartographic style
-    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(dir.y) > 0.9);
-    let tu = normalize(cross(dir, up_ref));
-    let tv = normalize(cross(dir, tu));
-    let px_step = clamp(dir_fw * 1.10, 0.00014, 0.0065);
-    let hx = sample_carto_elevation(normalize(dir + tu * px_step), px_km, max(stress_val, 0.0)) - h;
-    let hy = sample_carto_elevation(normalize(dir + tv * px_step), px_km, max(stress_val, 0.0)) - h;
-    let step_km = max(px_step * max(u.render_opts.x, 500.0), 0.45);
-    let gx = hx / step_km;
-    let gy = hy / step_km;
+    // Orthonormal (east, north, dir) tangent frame for true NW cartographic hillshade
+    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(dir.y) > 0.92);
+    let east = normalize(cross(up_ref, dir));
+    let north = normalize(cross(dir, east));
+    let px_step = clamp(dir_fw * 1.15, 0.00014, 0.0065);
+    let h_e = sample_carto_elevation(normalize(dir + east * px_step), px_km, max(stress_val, 0.0));
+    let h_n = sample_carto_elevation(normalize(dir + north * px_step), px_km, max(stress_val, 0.0));
+    let step_km = max(px_step * radius_km, 0.45);
+    let gx = (h_e - h) / step_km;
+    let gy = (h_n - h) / step_km;
     let slope_mag = sqrt(gx * gx + gy * gy);
+
+    // Loremapper NW Lambertian hillshade (L from NW) with soft shadow compression
+    let exag = 24.0;
+    let hill_n = normalize(vec3<f32>(-gx * exag, -gy * exag, 1.0));
+    let hill_l = normalize(vec3<f32>(-0.62, 0.72, 0.60));
+    let shade_raw = (dot(hill_n, hill_l) - hill_l.z) / (1.0 - hill_l.z);
+    let shade = shade_raw / (1.0 + abs(shade_raw) * 0.85);
 
     // Check contour-hugging lakes
     var is_lake = false;
@@ -494,27 +638,114 @@ fn fs_globe(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // 1-pixel razor-sharp anti-aliased shoreline + crisp espresso-charcoal coastal ink border
-    let aa = clamp(h_fw * 0.72, 0.0012, 0.015);
+    // 1-pixel razor-sharp anti-aliased shoreline + crisp Loremapper dark-navy coastal ink
+    let aa = clamp(h_fw * 0.70, 0.0010, 0.014);
     let land_mask = smoothstep(-aa, aa, h);
-    let coast_ink = 1.0 - smoothstep(0.0, aa * 1.40, abs(h));
+    let coast_ink = 1.0 - smoothstep(0.0, aa * 1.38, abs(h));
+    let ink_col = vec3<f32>(0.014, 0.042, 0.068); // #1f3a4a
 
-    let sea_c = ocean_color(min(h, 0.0));
+    // Ocean depth colors + subtle underwater relief shading + concentric coastal ripples
+    var sea_c = ocean_color(min(h, 0.0));
+    sea_c = sea_c * (1.0 + shade * 0.14);
+    sea_c = sea_c * (0.985 + 0.03 * noise3(dir * 22.0, 13u));
+
+    let dist_px = h / max(h_fw, 0.0015);
+    if dist_px < 0.0 && h > -0.75 {
+        let dp = -dist_px;
+        let rk = (dp - 4.0) / 5.5;
+        if rk > 0.0 && rk < 3.5 {
+            let band = abs(fract(rk) - 0.5) * 5.5;
+            let rip = (1.0 - smoothstep(0.35, 1.05, band)) * (1.0 - rk / 3.5);
+            let shallow_fade = smoothstep(-0.75, -0.05, h);
+            let rip_col = vec3<f32>(0.807, 0.965, 1.000); // #e8fbff
+            sea_c = mix(sea_c, rip_col, rip * 0.42 * shallow_fade);
+        }
+    }
+
+    // Land hypsometric base + Fantasy Atlas biomes (grass, steppe, desert, forest canopy, rock, snow)
     var land_c = land_color(max(h, 0.0), slope_mag, arch);
-    let hill = clamp(1.0 + (-gx * 0.74 + gy * 0.67) * 8.2, 0.60, 1.32);
-    land_c = land_c * hill;
+    let earth_like = arch < 1.5 || (arch > 2.5 && arch < 3.5);
+    var forest_amt = 0.0;
+    var snow_amt = 0.0;
+
+    if earth_like {
+        let edge_n = noise3(dir * 18.0, 211u) * 0.22 + noise3(dir * 42.0, 223u) * 0.10;
+        let lush = clamp(clim_sample.a + edge_n * 0.45, 0.0, 1.0);
+        let desert_w = clamp(clim_sample.g + edge_n * 0.35, 0.0, 1.0) * smoothstep(2.8, 0.6, h);
+        forest_amt = clamp(clim_sample.r + edge_n * 0.45, 0.0, 1.0) * smoothstep(3.4, 1.5, h);
+        snow_amt = clamp(clim_sample.b + smoothstep(4.2, 6.0, h) + edge_n * 0.25, 0.0, 1.0);
+
+        let beach_keep = smoothstep(0.02, 0.14, h);
+        let grass_col = vec3<f32>(0.347, 0.651, 0.156) * (0.92 + 0.16 * noise3(dir * 28.0, 311u)); // #9fd36e
+        let steppe_col = vec3<f32>(0.687, 0.624, 0.223) * (0.94 + 0.12 * noise3(dir * 22.0, 317u)); // #d8cf82
+        let biome_base = mix(steppe_col, grass_col, lush);
+        land_c = mix(land_c, mix(biome_base, land_c, smoothstep(1.2, 3.6, h)), 0.72 * beach_keep);
+
+        if desert_w > 0.02 {
+            let dune_warp = noise3(dir * 14.0, 331u) * 6.0 + noise3(dir * 34.0, 337u) * 2.5;
+            let dune = sin(dune_warp);
+            var sand_col = vec3<f32>(0.888, 0.665, 0.275); // #f2d58f
+            sand_col = sand_col * (1.0 + 0.07 * smoothstep(0.55, 1.0, dune) - 0.06 * smoothstep(0.2, -0.6, dune));
+            land_c = mix(land_c, sand_col, desert_w * 0.85 * beach_keep);
+        }
+
+        if forest_amt > 0.02 {
+            let fbase = vec3<f32>(0.049, 0.275, 0.060); // #3f8f45 rich emerald forest
+            let dens = smoothstep(0.05, 0.62, forest_amt + noise3(dir * 24.0, 353u) * 0.16);
+            // Screen-space LOD tree crowns (~5.5 px per cluster) so canopy reads crisp at any zoom
+            let earth_circ = 6.2831853 * radius_km;
+            let target_km = max(px_km * 5.8, 0.28);
+            let tl = clamp(log2(max(earth_circ / target_km, 8.0)) - 2.6, 2.0, 9.0);
+            let t0 = floor(tl);
+            let sa = exp2(t0);
+            let ta = trees_3d(dir * sa, dens, fbase, east, north);
+            let tb = trees_3d(dir * sa * 2.0 + vec3<f32>(0.17, 0.37, 0.11), dens, fbase, east, north);
+            let tm = smoothstep(0.28, 0.72, tl - t0);
+            let tr = mix(ta, tb, tm);
+            let floor_col = mix(land_c, fbase * 0.74, dens * 0.85);
+            let canopy = mix(floor_col, tr.rgb, tr.a * 0.92);
+            let flat_forest = mix(land_c, fbase * (0.86 + 0.22 * noise3(dir * 32.0, 367u)), dens);
+            let crowns_vis = clamp(1.0 - smoothstep(14.0, 46.0, px_km) * 0.45, 0.45, 1.0);
+            let fcol = mix(flat_forest, canopy, crowns_vis);
+            land_c = mix(land_c, fcol, smoothstep(0.04, 0.50, forest_amt) * beach_keep);
+        }
+
+        if slope_mag > 0.065 && h > 1.2 {
+            let rock_w = clamp((slope_mag - 0.065) / 0.14, 0.0, 0.75) * smoothstep(1.2, 2.4, h);
+            let rock_col = vec3<f32>(0.386, 0.332, 0.279) * (0.86 + 0.28 * noise3(dir * 45.0, 389u));
+            land_c = mix(land_c, rock_col, rock_w * (1.0 - snow_amt * 0.7));
+        }
+
+        if snow_amt > 0.02 {
+            let snow_col = vec3<f32>(0.940, 0.965, 1.000); // #f8fbff
+            land_c = mix(land_c, snow_col, snow_amt * beach_keep);
+        }
+    }
+
+    // Apply Loremapper relief shading (stronger under forest/snow so ranges read clearly) + cool shadow tint
+    var sh = shade * (1.0 + 1.05 * forest_amt + 0.55 * snow_amt);
+    sh = sh / (1.0 + abs(sh) * 0.80);
+    let shadow_tint = vec3<f32>(0.023, 0.018, 0.052); // #2a2440 cool indigo shadow
+    if sh < 0.0 {
+        land_c = land_c * (1.0 + sh * 0.56);
+        land_c = mix(land_c, shadow_tint, clamp(-sh, 0.0, 1.0) * 0.24 * (1.0 - 0.65 * snow_amt));
+        if snow_amt > 0.05 {
+            land_c = mix(land_c, land_c * vec3<f32>(0.76, 0.85, 1.0), snow_amt * clamp(-sh * 1.8, 0.0, 1.0));
+        }
+    } else {
+        land_c = land_c * (1.0 + sh * 0.38);
+    }
 
     var albedo = mix(sea_c, land_c, land_mask);
     if is_lake {
-        let lake_col = vec3<f32>(0.102, 0.258, 0.332);
-        let ink = vec3<f32>(0.021, 0.026, 0.023);
-        albedo = mix(lake_col, ink, lake_edge * 0.85);
+        let lake_col = vec3<f32>(0.147, 0.546, 0.723);
+        albedo = mix(lake_col, ink_col, lake_edge * 0.88);
     }
-    albedo = mix(albedo, vec3<f32>(0.021, 0.026, 0.023), coast_ink * 0.88);
+    albedo = mix(albedo, ink_col, coast_ink * 0.90);
 
-    // Flat 2D cartographic readability: NO shiny ocean glare, only subtle limb edge framing
-    let limb = pow(max(dot(dir, v), 0.0), 0.32);
-    let map_light = (0.86 + 0.14 * limb) * (0.94 + 0.06 * max(dot(dir, l), 0.0));
+    // Subtle 3D globe limb framing without dulling map colors
+    let limb = pow(max(dot(dir, v), 0.0), 0.26);
+    let map_light = (0.91 + 0.09 * limb) * (0.96 + 0.04 * max(dot(dir, l), 0.0));
     return vec4<f32>(clamp(albedo * map_light, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 
@@ -574,9 +805,9 @@ fn fs_river(in: RiverOut) -> @location(0) vec4<f32> {
     }
     let bank_start = max(0.72, 1.0 - fw * 2.1);
     let bank = smoothstep(bank_start, 0.98, d);
-    let water_col = vec3<f32>(0.115, 0.310, 0.440);
-    let bank_ink = vec3<f32>(0.025, 0.042, 0.055);
-    let base_col = mix(water_col, bank_ink, bank * 0.85);
+    let water_col = vec3<f32>(0.075, 0.435, 0.680);
+    let bank_ink = vec3<f32>(0.014, 0.042, 0.068);
+    let base_col = mix(water_col, bank_ink, bank * 0.82);
     return vec4<f32>(base_col, alpha);
 }
 "#;
@@ -612,6 +843,7 @@ pub struct StreamedGlobeRenderer {
     height_tex: wgpu::Texture,
     macro_res: u32,
     meta_tex: wgpu::Texture,
+    climate_tex: wgpu::Texture,
     meta_sampler: wgpu::Sampler,
 
     detail_lut_tex: wgpu::Texture,
@@ -715,6 +947,16 @@ impl StreamedGlobeRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -745,7 +987,20 @@ impl StreamedGlobeRenderer {
         let height_res = 16;
         let macro_res = 16;
         let height_tex = create_r32_cube(device, queue, height_res, &vec![0.0; 6 * 16 * 16]);
-        let meta_tex = create_rgba8_cube(device, queue, macro_res, &vec![0u8; 6 * 16 * 16 * 4]);
+        let meta_tex = create_rgba8_cube(
+            device,
+            queue,
+            macro_res,
+            &vec![0u8; 6 * 16 * 16 * 4],
+            "planetaria_meta_cube",
+        );
+        let climate_tex = create_rgba8_cube(
+            device,
+            queue,
+            macro_res,
+            &vec![0u8; 6 * 16 * 16 * 4],
+            "planetaria_climate_cube",
+        );
         let detail_lut_tex = create_lut_tex(device, queue);
         let detail_atlas_tex = create_detail_atlas_tex(device);
 
@@ -755,6 +1010,7 @@ impl StreamedGlobeRenderer {
             &uniform_buffer,
             &height_tex,
             &meta_tex,
+            &climate_tex,
             &meta_sampler,
             &detail_lut_tex,
             &detail_atlas_tex,
@@ -968,6 +1224,7 @@ impl StreamedGlobeRenderer {
             height_tex,
             macro_res,
             meta_tex,
+            climate_tex,
             meta_sampler,
             detail_lut_tex,
             detail_atlas_tex,
@@ -1119,9 +1376,24 @@ impl StreamedGlobeRenderer {
             meta_bytes.push(stress_u8);
         }
 
+        let climate_bytes = compute_climate_cube(new_h_res as usize, heights_km, new_m_res as usize);
+
         if self.macro_res != new_m_res {
             self.macro_res = new_m_res;
-            self.meta_tex = create_rgba8_cube(device, queue, new_m_res, &meta_bytes);
+            self.meta_tex = create_rgba8_cube(
+                device,
+                queue,
+                new_m_res,
+                &meta_bytes,
+                "planetaria_meta_cube",
+            );
+            self.climate_tex = create_rgba8_cube(
+                device,
+                queue,
+                new_m_res,
+                &climate_bytes,
+                "planetaria_climate_cube",
+            );
             rebuilt = true;
         } else {
             queue.write_texture(
@@ -1143,6 +1415,25 @@ impl StreamedGlobeRenderer {
                     depth_or_array_layers: 6,
                 },
             );
+            queue.write_texture(
+                wgpu::ImageCopyTexture {
+                    texture: &self.climate_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &climate_bytes,
+                wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(new_m_res * 4),
+                    rows_per_image: Some(new_m_res),
+                },
+                wgpu::Extent3d {
+                    width: new_m_res,
+                    height: new_m_res,
+                    depth_or_array_layers: 6,
+                },
+            );
         }
 
         if rebuilt {
@@ -1152,6 +1443,7 @@ impl StreamedGlobeRenderer {
                 &self.uniform_buffer,
                 &self.height_tex,
                 &self.meta_tex,
+                &self.climate_tex,
                 &self.meta_sampler,
                 &self.detail_lut_tex,
                 &self.detail_atlas_tex,
@@ -1565,6 +1857,7 @@ fn build_globe_bg(
     uniform_buffer: &wgpu::Buffer,
     height_tex: &wgpu::Texture,
     meta_tex: &wgpu::Texture,
+    climate_tex: &wgpu::Texture,
     meta_sampler: &wgpu::Sampler,
     detail_lut_tex: &wgpu::Texture,
     detail_atlas_tex: &wgpu::Texture,
@@ -1574,6 +1867,10 @@ fn build_globe_bg(
         ..Default::default()
     });
     let m_view = meta_tex.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    let c_view = climate_tex.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
     });
@@ -1610,6 +1907,10 @@ fn build_globe_bg(
                 binding: 5,
                 resource: wgpu::BindingResource::TextureView(&atlas_view),
             },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(&c_view),
+            },
         ],
     })
 }
@@ -1641,16 +1942,118 @@ fn create_r32_cube(
     )
 }
 
+#[inline]
+fn smoothstep_f32(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn sample_height_nearest(heights_km: &[f32], h_res: usize, dir: DVec3) -> f32 {
+    if heights_km.is_empty() || h_res == 0 {
+        return 0.0;
+    }
+    let (face, u, v) = sphere_to_face_uv(dir);
+    let x = (((u + 1.0) * 0.5) * h_res as f64)
+        .floor()
+        .clamp(0.0, (h_res - 1) as f64) as usize;
+    let y = (((v + 1.0) * 0.5) * h_res as f64)
+        .floor()
+        .clamp(0.0, (h_res - 1) as f64) as usize;
+    let idx = face.index() * h_res * h_res + y * h_res + x;
+    heights_km.get(idx).copied().unwrap_or(0.0)
+}
+
+/// Computes spherical climate (prevailing winds, orographic rain shadows, temperature & moisture)
+/// packed as `[forest, desert, snow, lushness]` into an `Rgba8Unorm` cube array.
+fn compute_climate_cube(h_res: usize, heights_km: &[f32], macro_res: usize) -> Vec<u8> {
+    let total = 6 * macro_res * macro_res;
+    let mut out = vec![0u8; total * 4];
+    for face in CubeFace::ALL {
+        let f_idx = face.index();
+        for y in 0..macro_res {
+            let v = (y as f64 + 0.5) / macro_res as f64 * 2.0 - 1.0;
+            for x in 0..macro_res {
+                let u = (x as f64 + 0.5) / macro_res as f64 * 2.0 - 1.0;
+                let dir = face_uv_to_sphere(face, u, v);
+                let elev = sample_height_nearest(heights_km, h_res, dir);
+                let lat = dir.y.clamp(-1.0, 1.0).asin();
+                let abs_lat = lat.abs();
+
+                let t_lat = 28.0_f32 - 46.0_f32 * (abs_lat / std::f64::consts::FRAC_PI_2).powf(1.35) as f32;
+                let t_c = t_lat - 6.5 * elev.max(0.0);
+
+                let ref_up = if dir.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
+                let east = ref_up.cross(dir).normalize_or_zero();
+                let north = dir.cross(east).normalize_or_zero();
+
+                let lat_deg = abs_lat.to_degrees();
+                let hemi = if lat >= 0.0 { 1.0 } else { -1.0 };
+                let wind_from = if lat_deg < 30.0 {
+                    (east - north * hemi * 0.35).normalize_or_zero()
+                } else if lat_deg < 60.0 {
+                    (-east - north * hemi * 0.30).normalize_or_zero()
+                } else {
+                    east
+                };
+
+                let mut moisture = 0.28_f32;
+                let mut prev_h = elev;
+                for s in 1..=6 {
+                    let up_dir = (dir + wind_from * (s as f64 * 0.036)).normalize();
+                    let up_h = sample_height_nearest(heights_km, h_res, up_dir);
+                    if up_h <= 0.0 {
+                        moisture += 0.17 * (1.0 - s as f32 * 0.08);
+                    } else if up_h > 1.15 && prev_h < up_h {
+                        moisture *= 0.72;
+                    }
+                    if s == 1 && up_h <= 0.2 && elev > 0.3 {
+                        moisture += 0.24;
+                    }
+                    prev_h = up_h;
+                }
+
+                // Equatorial ITCZ & mid-latitude storm belts vs subtropical dry belt
+                let itcz = (-((lat / 0.24) * (lat / 0.24))).exp() as f32 * 0.38;
+                let storms = (-(((abs_lat - 0.85) / 0.28) * ((abs_lat - 0.85) / 0.28))).exp() as f32 * 0.30;
+                let sub_dry = (-(((abs_lat - 0.44) / 0.16) * ((abs_lat - 0.44) / 0.16))).exp() as f32 * 0.28;
+                let spatial = ((dir.x * 7.3 + dir.z * 5.9).sin() * (dir.y * 6.1).cos()) as f32 * 0.10;
+                moisture = (moisture + itcz + storms - sub_dry + spatial).clamp(0.0, 1.3);
+
+                let snow_w = (smoothstep_f32(-4.0, -14.0, t_c) * smoothstep_f32(0.15, 0.45, moisture))
+                    .max(smoothstep_f32(-13.0, -21.0, t_c));
+                let desert_w = smoothstep_f32(0.36, 0.16, moisture)
+                    * smoothstep_f32(4.0, 14.0, t_c)
+                    * (1.0 - snow_w);
+                let forest_w = smoothstep_f32(0.42, 0.70, moisture)
+                    * smoothstep_f32(-5.0, 4.0, t_c)
+                    * smoothstep_f32(3.4, 1.5, elev)
+                    * (1.0 - desert_w)
+                    * (1.0 - snow_w);
+                let lush_w = smoothstep_f32(0.22, 0.56, moisture) * smoothstep_f32(-4.0, 5.0, t_c);
+
+                let o = (f_idx * macro_res * macro_res + y * macro_res + x) * 4;
+                out[o] = (forest_w.clamp(0.0, 1.0) * 255.0) as u8;
+                out[o + 1] = (desert_w.clamp(0.0, 1.0) * 255.0) as u8;
+                out[o + 2] = (snow_w.clamp(0.0, 1.0) * 255.0) as u8;
+                out[o + 3] = (lush_w.clamp(0.0, 1.0) * 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
 fn create_rgba8_cube(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     res: u32,
     bytes: &[u8],
+    label: &str,
 ) -> wgpu::Texture {
     device.create_texture_with_data(
         queue,
         &wgpu::TextureDescriptor {
-            label: Some("planetaria_meta_cube"),
+            label: Some(label),
             size: wgpu::Extent3d {
                 width: res,
                 height: res,

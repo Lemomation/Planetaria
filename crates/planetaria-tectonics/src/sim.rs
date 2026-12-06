@@ -8,7 +8,7 @@ use planetaria_core::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 pub const LOCAL_SECTOR_LOD: u8 = 9;
@@ -222,84 +222,197 @@ impl TectonicWorld {
         }
 
         let macro_total = 6 * macro_res * macro_res;
-        on_progress(0.25, "Running stream-power watershed erosion on frozen epoch...");
-        let mut macro_dirs = Vec::with_capacity(macro_total);
-        for face in CubeFace::ALL {
-            for y in 0..macro_res {
-                let v = (y as f64 + 0.5) / macro_res as f64 * 2.0 - 1.0;
-                for x in 0..macro_res {
-                    let u = (x as f64 + 0.5) / macro_res as f64 * 2.0 - 1.0;
-                    macro_dirs.push(face_uv_to_sphere(face, u, v));
-                }
-            }
-        }
-
         let pure_ocean = config.water_coverage_target >= 0.999
             || (config.archetype == PlanetArchetype::OceanWorld
                 && config.continental_fraction <= 0.001);
         let relief_scale = (differentiation.max_relief_km / 20.0).clamp(0.45, 2.0) as f32;
+        let radius_km = config.radius_km.max(1000.0) as f32;
 
-        let mut landness = vec![0.0f32; macro_total];
-        let mut orogen = vec![0.0f32; macro_total];
-        let mut arc = vec![0.0f32; macro_total];
-        let mut trench = vec![0.0f32; macro_total];
-        let mut ridge = vec![0.0f32; macro_total];
+        // Use high-res working grid (up to 256x256x6) so coasts & watersheds never quantize to 96x96 blocks
+        let work_res = if height_res >= 256 {
+            256
+        } else {
+            height_res
+        };
+        let work_total = 6 * work_res * work_res;
 
-        for i in 0..macro_total {
-            let c = epoch.macro_cells[i];
-            landness[i] = if c.elevation_km >= 0.0 {
-                0.25 + (c.elevation_km / 6.0).clamp(0.0, 1.0)
+        on_progress(0.22, "Upsampling continuous tectonic fields to high-res grid...");
+        let work_dirs: Vec<DVec3> = (0..work_total)
+            .into_par_iter()
+            .map(|i| {
+                let face = CubeFace::ALL[i / (work_res * work_res)];
+                let rem = i % (work_res * work_res);
+                let y = rem / work_res;
+                let x = rem % work_res;
+                let u = (x as f64 + 0.5) / work_res as f64 * 2.0 - 1.0;
+                let v = (y as f64 + 0.5) / work_res as f64 * 2.0 - 1.0;
+                face_uv_to_sphere(face, u, v)
+            })
+            .collect();
+
+        // Read continuous tectonic fields directly from DriftEpoch (or smooth fallback if empty)
+        let has_continuous = epoch.landness.len() == macro_total;
+        let fallback_landness: Vec<f32>;
+        let fallback_crust: Vec<f32>;
+        let fallback_zeros: Vec<f32>;
+        let (src_landness, src_crust, src_orogen, src_arc, src_trench, src_ridge, src_old, src_hot) =
+            if has_continuous {
+                (
+                    &epoch.landness,
+                    &epoch.crust,
+                    &epoch.orogen,
+                    &epoch.arc,
+                    &epoch.trench,
+                    &epoch.ridge,
+                    &epoch.old_orogen,
+                    &epoch.hotspot,
+                )
             } else {
-                -0.25 + (c.elevation_km / 6.0).clamp(-1.0, 0.0)
+                fallback_landness = epoch
+                    .macro_cells
+                    .iter()
+                    .map(|c| (c.elevation_km / 4.0).clamp(-1.2, 1.5))
+                    .collect();
+                fallback_crust = epoch
+                    .macro_cells
+                    .iter()
+                    .map(|c| {
+                        if c.crust_type == CrustType::Continental {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect();
+                fallback_zeros = vec![0.0f32; macro_total];
+                (
+                    &fallback_landness,
+                    &fallback_crust,
+                    &fallback_zeros,
+                    &fallback_zeros,
+                    &fallback_zeros,
+                    &fallback_zeros,
+                    &fallback_zeros,
+                    &fallback_zeros,
+                )
             };
-            if c.stress > 0.0 {
-                orogen[i] = c.stress;
-                if matches!(c.boundary, BoundaryKind::Convergent)
-                    && c.crust_type == CrustType::Oceanic
-                {
-                    trench[i] = c.stress;
-                }
+
+        let upsample_field = |src: &[f32]| -> Vec<f32> {
+            if work_res == macro_res {
+                src.to_vec()
             } else {
-                ridge[i] = -c.stress;
+                work_dirs
+                    .par_iter()
+                    .map(|&d| Self::catmull_sample_field(src, macro_res, d))
+                    .collect()
             }
-            if c.elevation_km > 2.2 && matches!(c.boundary, BoundaryKind::Convergent) {
-                arc[i] = 0.35 * c.stress.max(0.0);
-            }
-        }
+        };
 
-        let nbrs = Self::build_neighbor_table(&macro_dirs, macro_res);
+        let mut work_landness = upsample_field(src_landness);
+        let work_crust = upsample_field(src_crust);
+        let work_orogen = upsample_field(src_orogen);
+        let work_arc = upsample_field(src_arc);
+        let work_trench = upsample_field(src_trench);
+        let work_ridge = upsample_field(src_ridge);
+        let work_old = upsample_field(src_old);
+        let work_hot = upsample_field(src_hot);
+
+        // Estimate sea threshold before adding multi-octave Mandelbrot fractal coast detail on work_res
+        let est_t = if pure_ocean {
+            10.0
+        } else {
+            let mut sorted = work_landness.clone();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let idx = ((config.water_coverage_target.clamp(0.0, 0.995) * sorted.len() as f64)
+                as usize)
+                .min(sorted.len() - 1);
+            sorted[idx]
+        };
+
         if !pure_ocean {
-            Self::cleanup_coastal_pinholes(&mut landness, &nbrs, 0.0);
+            on_progress(0.36, "Fretting fractal coastlines & volcanic island arcs...");
+            work_landness
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, l)| {
+                    let dir = work_dirs[i];
+                    let dist = (*l - est_t).abs();
+                    if dist < 0.72 {
+                        let coast_w = (1.0 - dist / 0.72).powf(0.85);
+                        let warp_p = DVec3::new(
+                            fbm_3d(dir * 4.5, seed_noise + 401, 2),
+                            fbm_3d(dir * 4.5, seed_noise + 409, 2),
+                            fbm_3d(dir * 4.5, seed_noise + 419, 2),
+                        ) * 0.14;
+                        let wdir = (dir + warp_p).normalize();
+                        // Mandelbrot fractal shoreline (gain=0.62 -> natural gulfs, headlands & islets)
+                        let f = fbm_3d_gain(wdir * 9.5, seed_noise + 503, 5, 0.62) as f32;
+                        *l += 0.34 * coast_w * f;
+                    }
+                    // Break volcanic arcs & shallow shelves into natural island chains
+                    if work_arc[i] > 0.05 {
+                        let arc_mod = ((fbm_3d(dir * 16.0, seed_noise + 613, 3) + 0.15) * 1.1)
+                            .clamp(0.0, 1.0) as f32;
+                        *l += 0.24 * work_arc[i] * arc_mod;
+                    }
+                });
         }
 
-        let mut macro_elev = vec![0.0f32; macro_total];
-        let mut macro_flow = vec![0.0f32; macro_total];
+        let sea_t = if pure_ocean {
+            10.0
+        } else {
+            let mut sorted_f = work_landness.clone();
+            sorted_f.sort_by(|a, b| a.total_cmp(b));
+            let idx = ((config.water_coverage_target.clamp(0.0, 0.995) * sorted_f.len() as f64)
+                as usize)
+                .min(sorted_f.len() - 1);
+            sorted_f[idx]
+        };
+
+        on_progress(0.48, "Running 8-neighbor stream-power watershed erosion...");
+        let nbrs8 = Self::build_neighbor_table_8(&work_dirs, work_res);
+        if !pure_ocean {
+            Self::cleanup_isolated_specks_8(&mut work_landness, &nbrs8, sea_t);
+        }
+
+        let mut work_elev = vec![0.0f32; work_total];
+        let mut work_flow = vec![0.0f32; work_total];
         if pure_ocean {
-            for i in 0..macro_total {
-                macro_elev[i] = epoch.heights_km[i].min(-0.5);
+            for i in 0..work_total {
+                let ab = -3.8
+                    + (work_landness[i] - sea_t).clamp(-2.0, 0.0) * 0.5
+                    + work_ridge[i] * 1.4
+                    - work_trench[i] * 2.2
+                    + fbm_3d(work_dirs[i] * 4.0, seed_noise + 907, 3) as f32 * 0.35;
+                work_elev[i] = ab.min(-0.5);
             }
         } else {
             let max_land_km = (differentiation.max_relief_km * 0.52).clamp(2.5, 11.0) as f32;
-            Self::compute_stream_power_relief(
-                &macro_dirs,
-                &nbrs,
-                &landness,
-                &orogen,
-                &arc,
-                &trench,
-                &ridge,
-                0.0,
+            Self::compute_stream_power_relief_v2(
+                &work_dirs,
+                &nbrs8,
+                &work_landness,
+                &work_crust,
+                &work_orogen,
+                &work_arc,
+                &work_trench,
+                &work_ridge,
+                &work_old,
+                &work_hot,
+                sea_t,
+                radius_km,
                 relief_scale,
                 max_land_km,
                 seed_noise,
                 config.water_coverage_target,
                 config.archetype,
-                &mut macro_elev,
-                &mut macro_flow,
+                &mut work_elev,
+                &mut work_flow,
             );
         }
 
-        on_progress(0.65, "Synthesizing 512x512x6 float32 spherical heightfield...");
+        on_progress(0.72, "Synthesizing 512x512x6 float32 spherical heightfield...");
+        let work_land_rel: Vec<f32> = work_landness.iter().map(|&l| l - sea_t).collect();
         let total_h = 6 * height_res * height_res;
         let mut heights_km: Vec<f32> = (0..total_h)
             .into_par_iter()
@@ -311,41 +424,49 @@ impl TectonicWorld {
                 let u = (x as f64 + 0.5) / height_res as f64 * 2.0 - 1.0;
                 let v = (y as f64 + 0.5) / height_res as f64 * 2.0 - 1.0;
                 let dir = face_uv_to_sphere(face, u, v);
-                let base = Self::catmull_sample_field(&macro_elev, macro_res, dir);
+                let base = Self::catmull_sample_field(&work_elev, work_res, dir);
                 if pure_ocean {
                     return base.min(-0.5);
                 }
-                let coast_band = (1.0 - (base.abs() / 0.95).clamp(0.0, 1.0)).powf(1.6) as f64;
+
+                let rel_l = Self::catmull_sample_field(&work_land_rel, work_res, dir);
                 let warp_p = DVec3::new(
-                    fbm_3d(dir * 6.5, seed_noise + 401, 2),
-                    fbm_3d(dir * 6.5, seed_noise + 409, 2),
-                    fbm_3d(dir * 6.5, seed_noise + 419, 2),
-                ) * 0.14;
+                    fbm_3d(dir * 7.5, seed_noise + 431, 2),
+                    fbm_3d(dir * 7.5, seed_noise + 439, 2),
+                    fbm_3d(dir * 7.5, seed_noise + 449, 2),
+                ) * 0.08;
                 let wdir = (dir + warp_p).normalize();
-                let fret = fbm_3d_gain(wdir * 16.0, seed_noise + 911, 5, 0.64) * 0.44 * coast_band;
-                // Subduction & shallow-shelf archipelago islets
-                let shelf_arch = if base > -0.75 && base < 0.25 {
-                    let island_r = ridged_fbm_3d(wdir * 24.0, seed_noise + 1103, 4);
-                    if island_r > 0.66 {
-                        (island_r - 0.66) * 1.45 * coast_band
+
+                // Fine 512-resolution fractal coastline so shorelines never stair-step on work_res
+                let fine_coast = fbm_3d_gain(wdir * 19.0, seed_noise + 911, 3, 0.62) as f32;
+                let coast_zone = (1.0 - (rel_l.abs() / 0.28).clamp(0.0, 1.0)).powf(1.2);
+                let rel_fine = rel_l + 0.14 * coast_zone * fine_coast;
+
+                let mut h = if rel_fine >= 0.0 {
+                    if base >= 0.0 {
+                        base
                     } else {
-                        0.0
+                        0.004 + rel_fine * 0.22
                     }
+                } else if base < 0.0 {
+                    base
                 } else {
-                    0.0
+                    -0.008 + rel_fine * 0.25
                 };
+
+                // Alpine ridge & hill micro-detail ONLY on uneven uplands (plains & beaches stay smooth)
                 let stress = epoch.macro_cells[Self::dir_to_cell_index(dir, macro_res)]
                     .stress
-                    .max(0.0) as f64;
-                let ridge_detail = if base > 0.15 {
-                    (ridged_fbm_3d(wdir * 26.0, seed_noise + 1409, 4) - 0.34)
-                        * 0.56
-                        * ((base / 2.0).clamp(0.0, 1.0) as f64)
-                        * (0.45 + stress * 0.95)
-                } else {
-                    0.0
-                };
-                base + (fret + shelf_arch + ridge_detail) as f32
+                    .max(0.0);
+                if h > 0.22 {
+                    let upland = ((h - 0.22) / 1.8).clamp(0.0, 1.0);
+                    let ridge_d = (ridged_fbm_3d(wdir * 28.0, seed_noise + 1409, 4) as f32 - 0.36)
+                        * 0.42
+                        * upland
+                        * (0.35 + stress * 0.95);
+                    h = (h + ridge_d).max(0.01);
+                }
+                h
             })
             .collect();
 
@@ -359,7 +480,7 @@ impl TectonicWorld {
                 * sample_vals.len() as f64) as usize)
                 .min(sample_vals.len() - 1);
             let q = sample_vals[target_idx];
-            if q.abs() > 0.12 {
+            if q.abs() > 0.04 {
                 heights_km.par_iter_mut().for_each(|h| *h -= q);
                 q
             } else {
@@ -368,9 +489,20 @@ impl TectonicWorld {
         };
 
         let mut cells = epoch.macro_cells.clone();
-        for i in 0..macro_total {
-            cells[i].elevation_km = macro_elev[i] - sea_level;
-            cells[i].water_flow = macro_flow[i];
+        for face in CubeFace::ALL {
+            let f_idx = face.index();
+            for y in 0..macro_res {
+                let v = (y as f64 + 0.5) / macro_res as f64 * 2.0 - 1.0;
+                for x in 0..macro_res {
+                    let u = (x as f64 + 0.5) / macro_res as f64 * 2.0 - 1.0;
+                    let dir = face_uv_to_sphere(face, u, v);
+                    let mi = f_idx * macro_res * macro_res + y * macro_res + x;
+                    let wi = Self::dir_to_cell_index(dir, work_res);
+                    let hi = Self::dir_to_cell_index(dir, height_res);
+                    cells[mi].elevation_km = heights_km[hi];
+                    cells[mi].water_flow = work_flow[wi];
+                }
+            }
         }
 
         let mut world = Self {
@@ -775,6 +907,315 @@ impl TectonicWorld {
         world
     }
 
+    pub(crate) fn build_neighbor_table_8(dirs: &[DVec3], resolution: usize) -> Vec<[usize; 8]> {
+        let step_uv = 2.0 / resolution as f64;
+        let mut table = Vec::with_capacity(dirs.len());
+        let offsets = [
+            (-1.0, 0.0),
+            (1.0, 0.0),
+            (0.0, -1.0),
+            (0.0, 1.0),
+            (-1.0, -1.0),
+            (1.0, -1.0),
+            (-1.0, 1.0),
+            (1.0, 1.0),
+        ];
+        for face in CubeFace::ALL {
+            for y in 0..resolution {
+                let v = (y as f64 + 0.5) / resolution as f64 * 2.0 - 1.0;
+                for x in 0..resolution {
+                    let u = (x as f64 + 0.5) / resolution as f64 * 2.0 - 1.0;
+                    let mut nbrs = [0usize; 8];
+                    for (k, (du, dv)) in offsets.into_iter().enumerate() {
+                        let nd = Self::step_tangent(face, u, v, du * step_uv, dv * step_uv);
+                        nbrs[k] = Self::dir_to_cell_index(nd, resolution);
+                    }
+                    table.push(nbrs);
+                }
+            }
+        }
+        table
+    }
+
+    /// Removes ONLY completely isolated 1-cell specks (surrounded on all 8 sides) without squaring off coasts.
+    fn cleanup_isolated_specks_8(landness: &mut [f32], nbrs8: &[[usize; 8]], sea_t: f32) {
+        let n = landness.len();
+        let prev = landness.to_vec();
+        for i in 0..n {
+            let mut land_nbrs = 0usize;
+            for &nb in &nbrs8[i] {
+                if prev[nb] >= sea_t {
+                    land_nbrs += 1;
+                }
+            }
+            if prev[i] < sea_t && land_nbrs == 8 {
+                landness[i] = sea_t + 0.02;
+            } else if prev[i] >= sea_t && land_nbrs == 0 {
+                landness[i] = sea_t - 0.02;
+            }
+        }
+    }
+
+    #[inline]
+    fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+        let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// Smooth geodesic distance-to-coastline (km) on the 8-neighbor spherical graph.
+    fn compute_coast_distance_km(
+        dirs: &[DVec3],
+        nbrs8: &[[usize; 8]],
+        landness: &[f32],
+        sea_t: f32,
+        radius_km: f32,
+        max_km: f32,
+    ) -> Vec<f32> {
+        let n = dirs.len();
+        let mut dist = vec![max_km; n];
+        let mut queue = VecDeque::with_capacity(n / 12);
+
+        for i in 0..n {
+            let is_land = landness[i] >= sea_t;
+            let mut is_coast = false;
+            for &nb in &nbrs8[i] {
+                if (landness[nb] >= sea_t) != is_land {
+                    is_coast = true;
+                    break;
+                }
+            }
+            if is_coast {
+                dist[i] = 0.0;
+                queue.push_back(i);
+            }
+        }
+
+        while let Some(cur) = queue.pop_front() {
+            let cur_d = dist[cur];
+            if cur_d >= max_km {
+                continue;
+            }
+            let d_cur = dirs[cur];
+            for &nb in &nbrs8[cur] {
+                let step_km = (d_cur.distance(dirs[nb]) as f32) * radius_km;
+                let nd = cur_d + step_km;
+                if nd < dist[nb] && nd <= max_km {
+                    dist[nb] = nd;
+                    queue.push_back(nb);
+                }
+            }
+        }
+        dist
+    }
+
+    /// 8-neighbor Priority-Flood + Stream-Power Law equilibrium relief + Loremapper coastal shelves.
+    #[allow(clippy::too_many_arguments)]
+    fn compute_stream_power_relief_v2(
+        dirs: &[DVec3],
+        nbrs8: &[[usize; 8]],
+        landness: &[f32],
+        crust: &[f32],
+        orogen: &[f32],
+        arc: &[f32],
+        trench: &[f32],
+        ridge: &[f32],
+        old_orogen: &[f32],
+        hotspot: &[f32],
+        sea_t: f32,
+        radius_km: f32,
+        relief_scale: f32,
+        max_land_km: f32,
+        seed: u64,
+        water_target: f64,
+        archetype: PlanetArchetype,
+        elevations: &mut [f32],
+        water_flows: &mut [f32],
+    ) {
+        let n = dirs.len();
+        let coast_km =
+            Self::compute_coast_distance_km(dirs, nbrs8, landness, sea_t, radius_km, 2800.0);
+
+        let mut rcv = vec![usize::MAX; n];
+        let mut visited = vec![false; n];
+        let mut order = Vec::with_capacity(n);
+        let mut heap: BinaryHeap<Reverse<OrdCell>> = BinaryHeap::new();
+
+        let mut uplift = vec![0.0f32; n];
+        let mut route_h = vec![0.0f32; n];
+        let mut built = vec![0.0f32; n];
+
+        for i in 0..n {
+            let d = dirs[i];
+            if landness[i] < sea_t {
+                visited[i] = true;
+                continue;
+            }
+            let ck = coast_km[i];
+            let plateau_n =
+                Self::smoothstep_f32(0.10, 0.42, fbm_3d(d * 2.4, seed + 241, 3) as f32);
+            let hill_n = Self::smoothstep_f32(-0.08, 0.42, fbm_3d(d * 3.3, seed + 251, 3) as f32);
+            let basin_n = 0.35
+                + 1.05 * Self::smoothstep_f32(-0.35, 0.35, fbm_3d(d * 1.8, seed + 263, 3) as f32);
+            let het = 0.65 + 0.70 * (0.5 + 0.5 * fbm_3d(d * 7.2, seed + 271, 3) as f32);
+
+            let r = ridged_fbm_3d(d * 11.0, seed + 313, 4) as f32;
+            let o = orogen[i].clamp(0.0, 1.3);
+            let u = het
+                * (0.015 * basin_n
+                    + 0.048 * hill_n
+                    + 0.085 * old_orogen[i] * (0.4 + r * 0.8)
+                    + 0.145 * arc[i] * (0.5 + r * 0.7)
+                    + 0.240 * o.powf(1.15) * (0.45 + r * 0.85))
+                * relief_scale.clamp(0.45, 1.8);
+            uplift[i] = u.max(0.010);
+
+            let inland = (ck / 900.0).clamp(0.0, 1.0).powf(0.75);
+            let plateau = 0.58
+                * plateau_n
+                * Self::smoothstep_f32(140.0, 620.0, ck)
+                * (1.0 - (o * 1.4).min(1.0));
+            let volc_cone = (0.95 * arc[i] + 1.65 * hotspot[i].powf(1.4))
+                * (0.45 + 0.55 * Self::smoothstep_f32(0.0, 65.0, ck));
+            built[i] = 0.004 + 0.14 * inland + plateau + volc_cone;
+
+            let jitter = fbm_3d(d * 24.0, seed + 881, 2) as f32;
+            route_h[i] = ((landness[i] - sea_t).max(0.0)
+                + o * 0.90
+                + arc[i] * 0.65
+                + old_orogen[i] * 0.40
+                + jitter * 0.05)
+                .max(0.001);
+        }
+
+        for i in 0..n {
+            if visited[i] {
+                continue;
+            }
+            if nbrs8[i].iter().any(|&nb| landness[nb] < sea_t) {
+                visited[i] = true;
+                heap.push(Reverse(OrdCell {
+                    key: route_h[i],
+                    idx: i,
+                }));
+            }
+        }
+
+        while let Some(Reverse(OrdCell { idx, .. })) = heap.pop() {
+            order.push(idx);
+            for &nb in &nbrs8[idx] {
+                if !visited[nb] {
+                    visited[nb] = true;
+                    rcv[nb] = idx;
+                    heap.push(Reverse(OrdCell {
+                        key: route_h[nb],
+                        idx: nb,
+                    }));
+                }
+            }
+        }
+
+        let mut area = vec![1.0f32; n];
+        for &k in order.iter().rev() {
+            let r = rcv[k];
+            if r < n {
+                area[r] += area[k];
+            }
+        }
+
+        let mut h_eq = vec![0.0f32; n];
+        let mut max_eq = 0.01f32;
+        for &k in &order {
+            let r = rcv[k];
+            let base = if r < n { h_eq[r] } else { 0.004 };
+            let step_len = if r < n {
+                (dirs[k].distance(dirs[r]) as f32) * 160.0
+            } else {
+                1.0
+            };
+            let slope = (uplift[k] * area[k].max(1.0).powf(-0.42)).min(0.45);
+            let h = base + slope * step_len;
+            h_eq[k] = h;
+            if h > max_eq {
+                max_eq = h;
+            }
+        }
+
+        let norm_scale = (max_land_km * 0.85 / max_eq).clamp(0.45, 2.8);
+        let river_wet = water_target >= 0.15
+            && !matches!(
+                archetype,
+                PlanetArchetype::IceWorld | PlanetArchetype::GasGiant
+            );
+        let major_river_thresh = (n as f32 / 1100.0).max(20.0);
+        let knee = 0.55 * max_land_km;
+
+        for i in 0..n {
+            if landness[i] >= sea_t {
+                let raw = built[i] + h_eq[i] * norm_scale;
+                let shaped = if raw <= knee {
+                    raw
+                } else {
+                    knee + (max_land_km - knee)
+                        * ((raw - knee) / (max_land_km - knee).max(0.1)).tanh()
+                };
+                let coast_soft = 0.35 + 0.65 * Self::smoothstep_f32(0.0, 55.0, coast_km[i]);
+                elevations[i] = (0.004 + shaped * coast_soft).clamp(0.004, max_land_km);
+                if river_wet && area[i] >= major_river_thresh {
+                    let intensity =
+                        ((area[i] / (major_river_thresh * 5.0)).sqrt()).clamp(0.28, 0.92);
+                    water_flows[i] = intensity;
+                    elevations[i] = (elevations[i] - 0.03 * intensity).max(0.003);
+                }
+            } else {
+                let d = dirs[i];
+                let ck = coast_km[i];
+                let cr = crust[i].clamp(0.0, 1.0);
+                let sea_n = 1.05
+                    + 0.14 * fbm_3d(d * 2.2, seed + 701, 3) as f32
+                    + 0.04 * fbm_3d(d * 8.5, seed + 709, 2) as f32;
+                let wob = 0.6 + 0.8 * ((sea_n - 0.93) / 0.24).clamp(0.0, 1.0);
+                let shelf_w =
+                    (16.0 + 165.0 * cr * cr * (1.0 - 0.55 * orogen[i].min(1.0))) * wob * wob;
+                let shelf_d = 0.018 + 0.135 * Self::smoothstep_f32(0.0, shelf_w, ck);
+                let abyss_d = 3.8 * sea_n;
+                let slope_w = (65.0 + 230.0 * cr) * wob;
+                let mut depth = shelf_d
+                    + (abyss_d - shelf_d)
+                        * Self::smoothstep_f32(shelf_w, shelf_w + slope_w, ck);
+                depth -= 2.1 * ridge[i] + 2.2 * hotspot[i] + 1.5 * arc[i].max(0.0);
+                depth += 3.2 * trench[i];
+                let min_d = 0.005 + (0.0045 * ck).min(0.06);
+                elevations[i] = -depth.clamp(min_d, 7.5);
+            }
+        }
+
+        let mut sea_buf = elevations.to_vec();
+        for _ in 0..2 {
+            let prev = sea_buf.clone();
+            for i in 0..n {
+                if landness[i] >= sea_t {
+                    continue;
+                }
+                let mut sum = prev[i];
+                let mut cnt = 1.0f32;
+                for &nb in &nbrs8[i] {
+                    if landness[nb] < sea_t {
+                        sum += prev[nb];
+                        cnt += 1.0;
+                    }
+                }
+                let avg = sum / cnt;
+                let blend = Self::smoothstep_f32(6.0, 45.0, coast_km[i]);
+                sea_buf[i] = (prev[i] + (avg - prev[i]) * blend).min(-0.004);
+            }
+        }
+        for i in 0..n {
+            if landness[i] < sea_t {
+                elevations[i] = sea_buf[i];
+            }
+        }
+    }
+
     pub(crate) fn build_neighbor_table(dirs: &[DVec3], resolution: usize) -> Vec<[usize; 4]> {
         let step_uv = 2.0 / resolution as f64;
         let mut table = Vec::with_capacity(dirs.len());
@@ -965,10 +1406,10 @@ impl TectonicWorld {
         dirs.par_iter()
             .map(|&dir| {
                 let warp = DVec3::new(
-                    fbm_3d(dir * 2.8, seed + 11, 3),
-                    fbm_3d(dir * 2.8, seed + 23, 3),
-                    fbm_3d(dir * 2.8, seed + 37, 3),
-                ) * 0.18;
+                    fbm_3d(dir * 1.75, seed + 11, 3),
+                    fbm_3d(dir * 1.75, seed + 23, 3),
+                    fbm_3d(dir * 1.75, seed + 37, 3),
+                ) * 0.28;
                 let warped = (dir + warp).normalize();
                 let mut best_id = 0u16;
                 let mut best_score = f64::INFINITY;

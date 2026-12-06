@@ -6,6 +6,7 @@ use planetaria_core::{
     TectonicRegime,
 };
 use rayon::prelude::*;
+use std::collections::VecDeque;
 
 pub const TIMELINE_RES: usize = 96;
 pub const TIMELINE_EPOCHS: usize = 25;
@@ -20,6 +21,16 @@ pub struct DriftEpoch {
     pub plates: Vec<TectonicPlate>,
     pub macro_cells: Vec<TectonicCell>,
     pub heights_km: Vec<f32>,
+    /// Continuous unquantized fields for smooth high-res upsampling without grid-block artifacts.
+    pub landness: Vec<f32>,
+    pub crust: Vec<f32>,
+    pub orogen: Vec<f32>,
+    pub arc: Vec<f32>,
+    pub trench: Vec<f32>,
+    pub ridge: Vec<f32>,
+    pub rift: Vec<f32>,
+    pub old_orogen: Vec<f32>,
+    pub hotspot: Vec<f32>,
 }
 
 /// Precomputed sequence of plate tectonics & continental drift epochs for Phase 1.5 inspection.
@@ -31,8 +42,72 @@ pub struct TectonicTimeline {
     pub epochs: Vec<DriftEpoch>,
 }
 
+#[inline]
+fn gauss(x: f32, width: f32) -> f32 {
+    let r = x / width.max(1e-4);
+    (-r * r).exp()
+}
+
+#[inline]
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn random_unit_vec(rng: &mut SplitMix64) -> DVec3 {
+    let z = rng.range_f64(-1.0, 1.0);
+    let theta = rng.range_f64(0.0, std::f64::consts::TAU);
+    let r = (1.0 - z * z).max(0.0).sqrt();
+    DVec3::new(r * theta.cos(), z, r * theta.sin()).normalize()
+}
+
+/// Multi-source BFS on the spherical 8-neighbor graph returning geodesic chord distance (km)
+/// and the index of the nearest source cell.
+fn spherical_distance_field(
+    dirs: &[DVec3],
+    nbrs8: &[[usize; 8]],
+    sources: &[u8],
+    radius_km: f32,
+    max_km: f32,
+) -> (Vec<f32>, Vec<usize>) {
+    let n = dirs.len();
+    let mut dist = vec![max_km; n];
+    let mut near = vec![usize::MAX; n];
+    let mut queue = VecDeque::with_capacity(n / 8);
+
+    for (i, &s) in sources.iter().enumerate() {
+        if s != 0 {
+            dist[i] = 0.0;
+            near[i] = i;
+            queue.push_back(i);
+        }
+    }
+
+    while let Some(cur) = queue.pop_front() {
+        let cur_d = dist[cur];
+        if cur_d >= max_km {
+            continue;
+        }
+        let d_cur = dirs[cur];
+        let src = near[cur];
+        for &nb in &nbrs8[cur] {
+            if nb >= n {
+                continue;
+            }
+            let step_km = (d_cur.distance(dirs[nb]) as f32) * radius_km;
+            let nd = cur_d + step_km;
+            if nd < dist[nb] && nd <= max_km {
+                dist[nb] = nd;
+                near[nb] = src;
+                queue.push_back(nb);
+            }
+        }
+    }
+    (dist, near)
+}
+
 impl TectonicTimeline {
-    /// Simulates plate motion, subduction arcs, collision orogeny, and rifts across 25 keyframes (`0..240 Ma`).
+    /// Simulates plate motion, subduction arcs, collision orogeny, rifts, paleo-orogens, and hotspots across 25 keyframes (`0..240 Ma`).
     pub fn simulate_with_progress<F>(config: PlanetConfig, mut on_progress: F) -> Self
     where
         F: FnMut(f32, &str),
@@ -101,6 +176,15 @@ impl TectonicTimeline {
                     plates: vec![dummy_plate.clone()],
                     macro_cells,
                     heights_km,
+                    landness: Vec::new(),
+                    crust: Vec::new(),
+                    orogen: Vec::new(),
+                    arc: Vec::new(),
+                    trench: Vec::new(),
+                    ridge: Vec::new(),
+                    rift: Vec::new(),
+                    old_orogen: Vec::new(),
+                    hotspot: Vec::new(),
                 });
             }
             on_progress(1.0, "Atmospheric circulation timeline ready.");
@@ -112,7 +196,7 @@ impl TectonicTimeline {
             };
         }
 
-        on_progress(0.10, "Seeding lithosphere & tectonic plates...");
+        on_progress(0.10, "Seeding lithosphere, paleo-shields & mantle plumes...");
         let plate_count = config.plate_count.clamp(4, 48);
         let mut plates = TectonicWorld::generate_plates(&config, plate_count, &mut rng);
         let seed_noise = config.seed;
@@ -122,53 +206,96 @@ impl TectonicTimeline {
             || (config.archetype == PlanetArchetype::OceanWorld
                 && config.continental_fraction <= 0.001);
         let relief_scale = (differentiation.max_relief_km / 20.0).clamp(0.45, 2.0) as f32;
+        let radius_km = config.radius_km.max(1000.0) as f32;
 
-        // Precompute multi-scale 3D warped noise patterns for organic archipelagos, straits & ridges
-        let macro_noise: Vec<f32> = dirs
+        let nbrs8 = TectonicWorld::build_neighbor_table_8(&dirs, macro_res);
+
+        // Loremapper-inspired double domain-warped 3D Simplex shape noise for sweeping peninsulas, gulfs & organic coastlines
+        let shape_noise: Vec<f32> = dirs
             .par_iter()
             .map(|&d| {
-                let warp = DVec3::new(
-                    fbm_3d(d * 3.1, seed_noise + 19, 3),
-                    fbm_3d(d * 3.1, seed_noise + 59, 3),
-                    fbm_3d(d * 3.1, seed_noise + 83, 3),
-                ) * 0.28;
-                let w = (d + warp).normalize();
-                (fbm_3d(w * 2.5, seed_noise + 47, 4) * 0.78
-                    + fbm_3d(d * 5.2, seed_noise + 131, 3) * 0.28) as f32
+                let wx = fbm_3d(d * 1.35 + DVec3::new(3.1, 0.0, 0.0), seed_noise + 61, 3) * 0.36;
+                let wy = fbm_3d(d * 1.35 + DVec3::new(0.0, 8.2, 0.0), seed_noise + 62, 3) * 0.36;
+                let wz = fbm_3d(d * 1.35 + DVec3::new(0.0, 0.0, -4.4), seed_noise + 63, 3) * 0.36;
+                let wd = (d + DVec3::new(wx, wy, wz)).normalize();
+                (fbm_3d(wd * 1.95, seed_noise + 64, 4) * 0.82
+                    + fbm_3d(d * 3.8, seed_noise + 131, 3) * 0.18) as f32
             })
+            .collect();
+
+        // Paleo-orogens: worn-down ancient mountain belts from an earlier supercontinent cycle
+        let paleo_dist_km = {
+            let mut prng = SplitMix64::new(seed_noise.wrapping_add(404));
+            let mut p_seeds = Vec::with_capacity(9);
+            for _ in 0..9 {
+                p_seeds.push(random_unit_vec(&mut prng));
+            }
+            let paleo_ids: Vec<usize> = dirs
+                .par_iter()
+                .map(|&d| {
+                    let warp = DVec3::new(
+                        fbm_3d(d * 2.1, seed_noise + 411, 3),
+                        fbm_3d(d * 2.1, seed_noise + 419, 3),
+                        fbm_3d(d * 2.1, seed_noise + 421, 3),
+                    ) * 0.34;
+                    let wd = (d + warp).normalize();
+                    let mut best = 0usize;
+                    let mut best_d = f64::INFINITY;
+                    for (pi, &ps) in p_seeds.iter().enumerate() {
+                        let dist = 1.0 - wd.dot(ps);
+                        if dist < best_d {
+                            best_d = dist;
+                            best = pi;
+                        }
+                    }
+                    best
+                })
+                .collect();
+            let mut p_bnd = vec![0u8; total];
+            for i in 0..total {
+                if nbrs8[i].iter().any(|&nb| nb < total && paleo_ids[nb] != paleo_ids[i]) {
+                    p_bnd[i] = 1;
+                }
+            }
+            spherical_distance_field(&dirs, &nbrs8, &p_bnd, radius_km, 900.0).0
+        };
+
+        let strike_noise: Vec<f32> = dirs
+            .par_iter()
+            .map(|&d| (0.58 + 0.42 * fbm_3d(d * 2.5, seed_noise + 303, 3)).clamp(0.18, 1.0) as f32)
             .collect();
         let coast_noise: Vec<f32> = dirs
             .par_iter()
-            .map(|&d| fbm_3d_gain(d * 7.8, seed_noise + 503, 5, 0.64) as f32)
+            .map(|&d| fbm_3d_gain(d * 5.8, seed_noise + 503, 4, 0.62) as f32)
+            .collect();
+        let arc_breakup: Vec<f32> = dirs
+            .par_iter()
+            .map(|&d| smoothstep_f32(-0.08, 0.45, fbm_3d(d * 9.5, seed_noise + 607, 3) as f32))
             .collect();
         let ridge_noise: Vec<f32> = dirs
             .par_iter()
-            .map(|&d| ridged_fbm_3d(d * 10.5, seed_noise + 313, 3) as f32)
-            .collect();
-        let hotspot_chain: Vec<f32> = dirs
-            .par_iter()
-            .map(|&d| {
-                let warp = DVec3::new(
-                    fbm_3d(d * 4.5, seed_noise + 701, 2),
-                    fbm_3d(d * 4.5, seed_noise + 709, 2),
-                    fbm_3d(d * 4.5, seed_noise + 719, 2),
-                ) * 0.22;
-                let w = (d + warp).normalize();
-                let r = ridged_fbm_3d(w * 8.5, seed_noise + 733, 4);
-                let mask = fbm_3d(d * 2.8, seed_noise + 743, 2);
-                if r > 0.70 && mask > 0.05 {
-                    ((r - 0.70) * 3.2 * (0.4 + mask)) as f32
-                } else {
-                    0.0
-                }
-            })
+            .map(|&d| ridged_fbm_3d(d * 9.0, seed_noise + 313, 3) as f32)
             .collect();
 
-        let nbrs = TectonicWorld::build_neighbor_table(&dirs, macro_res);
-        let step_uv = 2.0 / macro_res as f64;
+        // Fixed mantle plumes that generate trailing volcanic island chains as plates drift over them
+        let n_plumes = if config.water_coverage_target > 0.78 {
+            14
+        } else {
+            7
+        };
+        let mut plumes = Vec::with_capacity(n_plumes);
+        let mut hrng = SplitMix64::new(seed_noise.wrapping_add(707));
+        for _ in 0..n_plumes {
+            plumes.push((
+                random_unit_vec(&mut hrng),
+                hrng.range_f64(0.75, 1.25) as f32,
+                (75.0 + hrng.next_f64() * 55.0) as f32,
+            ));
+        }
+
         let dt_drift = if active_tectonics { 0.042 } else { 0.005 };
-
         let mut acc_orogen = vec![0.0f32; total];
+        let mut acc_arc = vec![0.0f32; total];
         let mut acc_stress = vec![0.0f32; total];
         let mut epochs = Vec::with_capacity(TIMELINE_EPOCHS);
 
@@ -194,119 +321,196 @@ impl TectonicTimeline {
             }
 
             let plate_ids = TectonicWorld::assign_plates(&dirs, &plates, seed_noise);
-            let mut inst_stress = vec![0.0f32; total];
-            let mut inst_arc = vec![0.0f32; total];
+
+            // Broadly smoothed continental crust (passive shelves ~260-350 km wide)
+            let mut crust: Vec<f32> = plate_ids
+                .par_iter()
+                .map(|&pid| {
+                    if plates[pid as usize].crust_type == CrustType::Continental {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            for _ in 0..6 {
+                crust = TectonicWorld::diffuse_scalar_field(&crust, &dirs, macro_res, 0.54);
+            }
+
+            // Detect plate boundaries & relative convergence across 8 neighbors
+            let mut is_bnd = vec![0u8; total];
+            let mut b_conv = vec![0.0f32; total];
+            let mut b_other = vec![0u16; total];
             let mut boundaries = vec![BoundaryKind::Interior; total];
 
-            for face in CubeFace::ALL {
-                let f_idx = face.index();
-                for y in 0..macro_res {
-                    for x in 0..macro_res {
-                        let idx = f_idx * macro_res * macro_res + y * macro_res + x;
-                        let pid = plate_ids[idx];
-                        let dir = dirs[idx];
-                        let pa = &plates[pid as usize];
-                        let vel_a = pa.euler_pole.cross(dir);
+            for i in 0..total {
+                let pid = plate_ids[i];
+                let dir = dirs[i];
+                let pa = &plates[pid as usize];
+                let vel_a = pa.euler_pole.cross(dir);
+                let mut conv_sum = 0.0f64;
+                let mut cnt = 0u32;
+                let mut other_id = pid;
+                let mut max_abs = 0.0f64;
+                let mut kind = BoundaryKind::Interior;
 
-                        let mut max_abs = 0.0f64;
-                        let mut signed = 0.0f64;
-                        let mut kind = BoundaryKind::Interior;
-
-                        for &n_idx in &nbrs[idx] {
-                            let npid = plate_ids[n_idx];
-                            if npid != pid {
-                                let pb = &plates[npid as usize];
-                                let n_dir = dirs[n_idx];
-                                let vel_b = pb.euler_pole.cross(n_dir);
-                                let rel_v = vel_a - vel_b;
-                                let normal = (n_dir - dir).normalize_or_zero();
-                                let conv = rel_v.dot(normal);
-
-                                if active_tectonics {
-                                    if conv > 0.10 && conv > max_abs {
-                                        max_abs = conv;
-                                        signed = conv.min(1.0);
-                                        kind = BoundaryKind::Convergent;
-                                        if pa.crust_type == CrustType::Oceanic
-                                            && (pb.crust_type == CrustType::Continental
-                                                || (pb.crust_type == CrustType::Oceanic
-                                                    && pa.id < pb.id))
-                                        {
-                                            let base_conv = conv.min(1.0) as f32;
-                                            for (band_mul, band_w) in [(1.8, 0.55), (3.0, 0.85), (4.4, 0.45)] {
-                                                let arc_dir = (n_dir + normal * (step_uv * band_mul)).normalize();
-                                                let arc_idx =
-                                                    TectonicWorld::dir_to_cell_index(arc_dir, macro_res);
-                                                let mod_v = 0.50 + ridge_noise[arc_idx] * 0.90;
-                                                inst_arc[arc_idx] = inst_arc[arc_idx]
-                                                    .max(base_conv * band_w * mod_v);
-                                            }
-                                        }
-                                    } else if conv < -0.10 && (-conv) > max_abs {
-                                        max_abs = -conv;
-                                        signed = conv.max(-1.0);
-                                        kind = BoundaryKind::Divergent;
-                                    } else if kind == BoundaryKind::Interior {
-                                        kind = BoundaryKind::Transform;
-                                        signed = 0.12;
-                                    }
-                                } else {
-                                    kind = BoundaryKind::Transform;
-                                    signed = 0.08;
-                                }
-                            }
-                        }
-                        boundaries[idx] = kind;
-                        inst_stress[idx] = signed as f32;
+                for &nb in &nbrs8[i] {
+                    if nb >= total {
+                        continue;
                     }
+                    let npid = plate_ids[nb];
+                    if npid != pid {
+                        let pb = &plates[npid as usize];
+                        let n_dir = dirs[nb];
+                        let vel_b = pb.euler_pole.cross(n_dir);
+                        let rel_v = vel_a - vel_b;
+                        let normal = (n_dir - dir).normalize_or_zero();
+                        let conv = rel_v.dot(normal);
+                        conv_sum += conv;
+                        cnt += 1;
+                        if conv.abs() >= max_abs {
+                            max_abs = conv.abs();
+                            other_id = npid;
+                        }
+                        if active_tectonics {
+                            if conv > 0.08 && conv >= max_abs {
+                                kind = BoundaryKind::Convergent;
+                            } else if conv < -0.08 && (-conv) >= max_abs {
+                                kind = BoundaryKind::Divergent;
+                            } else if kind == BoundaryKind::Interior {
+                                kind = BoundaryKind::Transform;
+                            }
+                        } else if kind == BoundaryKind::Interior {
+                            kind = BoundaryKind::Transform;
+                        }
+                    }
+                }
+                if cnt > 0 {
+                    is_bnd[i] = 1;
+                    b_conv[i] = ((conv_sum / cnt as f64) / 1.15).clamp(-1.0, 1.0) as f32;
+                    b_other[i] = other_id;
+                    boundaries[i] = kind;
                 }
             }
 
-            for _ in 0..2 {
-                inst_stress = TectonicWorld::diffuse_scalar_field(&inst_stress, &dirs, macro_res, 0.56);
-                inst_arc = TectonicWorld::diffuse_scalar_field(&inst_arc, &dirs, macro_res, 0.54);
+            let (b_dist_km, b_near) =
+                spherical_distance_field(&dirs, &nbrs8, &is_bnd, radius_km, 1350.0);
+
+            let mut inst_orogen = vec![0.0f32; total];
+            let mut inst_arc = vec![0.0f32; total];
+            let mut inst_trench = vec![0.0f32; total];
+            let mut inst_ridge = vec![0.0f32; total];
+            let mut inst_rift = vec![0.0f32; total];
+            let mut inst_stress = vec![0.0f32; total];
+
+            for i in 0..total {
+                let d = b_dist_km[i];
+                let src = b_near[i];
+                if src >= total || d > 1300.0 {
+                    continue;
+                }
+                let c = b_conv[src];
+                let own = plate_ids[i];
+                let oth = b_other[src];
+                let own_c = plates[own as usize].crust_type == CrustType::Continental;
+                let oth_c = plates[oth as usize].crust_type == CrustType::Continental;
+
+                if active_tectonics {
+                    if c > 0.05 {
+                        let c_s = (c * 1.15).min(1.0);
+                        if own_c && oth_c {
+                            inst_orogen[i] = (1.45 * c_s * gauss(d, 410.0)).min(1.0);
+                        } else if own_c {
+                            // Ocean-continent subduction: Andean belt pushed inland
+                            inst_orogen[i] = (1.45 * c_s * gauss(d - 200.0, 225.0)).min(1.0);
+                        } else if oth_c {
+                            inst_trench[i] = c_s * gauss(d - 50.0, 55.0);
+                        } else if own > oth {
+                            inst_arc[i] = c_s * gauss(d - 140.0, 95.0);
+                        } else {
+                            inst_trench[i] = c_s * gauss(d - 42.0, 45.0);
+                        }
+                        inst_stress[i] = c_s * gauss(d, 260.0);
+                    } else if c < -0.05 {
+                        let e = (-c * 1.15).min(1.0);
+                        if !own_c {
+                            inst_ridge[i] = e * gauss(d, 320.0);
+                        } else if oth_c {
+                            inst_rift[i] = e * gauss(d, 160.0);
+                        }
+                        inst_stress[i] = -e * gauss(d, 260.0);
+                    }
+                } else {
+                    inst_stress[i] = 0.08 * gauss(d, 180.0);
+                }
+
+                inst_orogen[i] *= strike_noise[i];
+                inst_arc[i] *= strike_noise[i];
             }
 
             let mut peak_stress = 0.0_f32;
             for i in 0..total {
-                acc_stress[i] = (acc_stress[i] * 0.72 + inst_stress[i] * 0.55).clamp(-1.0, 1.0);
-                if acc_stress[i].abs() > peak_stress {
-                    peak_stress = acc_stress[i].abs();
-                }
-                // Slowly erode older dormant orogens while active collisions push fresh mountain ranges
-                let build = if inst_stress[i] > 0.0 {
-                    inst_stress[i] * 0.28
-                } else {
-                    0.0
-                };
-                acc_orogen[i] =
-                    (acc_orogen[i] * 0.88 + build + inst_arc[i] * 0.42).clamp(0.0, 1.9);
+                acc_stress[i] = (acc_stress[i] * 0.65 + inst_stress[i] * 0.55).clamp(-1.0, 1.0);
+                peak_stress = peak_stress.max(acc_stress[i].abs());
+                acc_orogen[i] = (acc_orogen[i] * 0.85 + inst_orogen[i] * 0.35).clamp(0.0, 1.6);
+                acc_arc[i] = (acc_arc[i] * 0.78 + inst_arc[i] * 0.40).clamp(0.0, 1.2);
             }
 
-            // Build landness + archipelago arcs + fast preview heightmap for this timeline epoch
-            let mut landness: Vec<f32> = (0..total)
+            // Old worn-down paleo-orogens inside continental crust
+            let mut old_orogen = vec![0.0f32; total];
+            for i in 0..total {
+                let cont_mask = ((crust[i] - 0.38) * 2.4).clamp(0.0, 1.0);
+                old_orogen[i] = gauss(paleo_dist_km[i], 175.0) * cont_mask * strike_noise[i];
+            }
+
+            // Trailing hotspot chains (e.g. Hawaii-Emperor chains across drifting plates)
+            let mut hotspot = vec![0.0f32; total];
+            for &(plume_p, strength, rad_km) in &plumes {
+                let p_idx = TectonicWorld::dir_to_cell_index(plume_p, macro_res);
+                let pl = &plates[plate_ids[p_idx] as usize];
+                let vel = pl.euler_pole.cross(plume_p);
+                let back = if vel.length_squared() > 1e-6 {
+                    -vel.normalize()
+                } else {
+                    DVec3::X
+                };
+                let step_rad = (125.0 / radius_km) as f64;
+                let chain_len = 5usize;
+                for b in 0..chain_len {
+                    let t = b as f64 * step_rad;
+                    let hp = (plume_p * t.cos() + back * t.sin()).normalize();
+                    let b_rad = rad_km * (1.0 - b as f32 * 0.09);
+                    let b_str = strength * (1.0 - b as f32 * 0.14);
+                    let search_rad = ((b_rad * 2.8) / radius_km) as f64;
+                    let cos_lim = search_rad.cos();
+                    for (ci, &cd) in dirs.iter().enumerate() {
+                        if cd.dot(hp) >= cos_lim {
+                            let d_km = (cd.distance(hp) as f32) * radius_km;
+                            let v = b_str * gauss(d_km, b_rad);
+                            if v > hotspot[ci] {
+                                hotspot[ci] = v;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Smooth continuous landness potential (no binary steps, no pinhole squaring)
+            let landness: Vec<f32> = (0..total)
                 .into_par_iter()
                 .map(|i| {
-                    let plate = &plates[plate_ids[i] as usize];
-                    let base = match plate.crust_type {
-                        CrustType::Continental => 0.88,
-                        CrustType::Oceanic => -0.64,
-                        CrustType::FluidBand => 0.0,
-                    };
-                    let arc_island = if plate.crust_type == CrustType::Oceanic {
-                        inst_arc[i] * 1.15 + hotspot_chain[i] * 0.95
-                    } else {
-                        0.0
-                    };
-                    base + macro_noise[i] * 0.48 + acc_orogen[i] * 0.50 + arc_island
+                    let base = crust[i] * 1.05 - 0.32;
+                    base + 0.42 * shape_noise[i]
+                        + 0.34 * acc_orogen[i]
+                        + 0.46 * acc_arc[i] * arc_breakup[i]
+                        + 0.65 * hotspot[i]
+                        - 0.44 * inst_rift[i] * crust[i]
                 })
                 .collect();
 
-            for _ in 0..3 {
-                landness = TectonicWorld::diffuse_scalar_field(&landness, &dirs, macro_res, 0.60);
-            }
-
-            let mut sorted = landness.clone();
+            // Fast preview heightmap for the 96x96 timeline scrubber
+            let mut preview_land = landness.clone();
+            let mut sorted = preview_land.clone();
             sorted.sort_by(|a, b| a.total_cmp(b));
             let est_t = if pure_ocean {
                 sorted[sorted.len() - 1] + 2.0
@@ -319,15 +523,15 @@ impl TectonicTimeline {
 
             if !pure_ocean {
                 for i in 0..total {
-                    let dist = (landness[i] - est_t).abs();
-                    if dist < 0.88 {
-                        let coast_w = (1.0 - dist / 0.88).powf(0.85);
-                        landness[i] += 0.44 * coast_w * coast_noise[i];
+                    let dist = (preview_land[i] - est_t).abs();
+                    if dist < 0.55 {
+                        let w = 1.0 - dist / 0.55;
+                        preview_land[i] += 0.28 * w * coast_noise[i];
                     }
                 }
             }
 
-            let mut sorted_f = landness.clone();
+            let mut sorted_f = preview_land.clone();
             sorted_f.sort_by(|a, b| a.total_cmp(b));
             let sea_t = if pure_ocean {
                 sorted_f[sorted_f.len() - 1] + 2.0
@@ -345,16 +549,23 @@ impl TectonicTimeline {
             for i in 0..total {
                 let plate = &plates[plate_ids[i] as usize];
                 let e = if pure_ocean {
-                    (-3.8 + (landness[i] - sea_t).clamp(-2.0, 0.0) * 0.55 - inst_arc[i].max(0.0) * 0.5)
+                    (-3.8 + (preview_land[i] - sea_t).clamp(-2.0, 0.0) * 0.55
+                        + inst_ridge[i] * 1.4
+                        - inst_trench[i] * 2.2)
                         .min(-0.5)
-                } else if landness[i] >= sea_t {
+                } else if preview_land[i] >= sea_t {
                     land_count += 1;
-                    let plain = (landness[i] - sea_t).powf(0.85) * 1.45;
-                    let ridge = acc_orogen[i] * (1.2 + ridge_noise[i] * 2.6) * relief_scale;
-                    (0.04 + plain + ridge).clamp(0.04, 9.5)
+                    let plain = (preview_land[i] - sea_t).powf(0.85) * 1.35;
+                    let ridge = (acc_orogen[i] * (1.2 + ridge_noise[i] * 2.4)
+                        + old_orogen[i] * 0.55
+                        + acc_arc[i] * 1.1
+                        + hotspot[i] * 1.4)
+                        * relief_scale;
+                    (0.02 + plain + ridge).clamp(0.02, 9.5)
                 } else {
-                    let shelf_t = ((sea_t - landness[i]) / 0.45).clamp(0.0, 1.0);
-                    (-0.14 - shelf_t * shelf_t * 3.8 + acc_stress[i].min(0.0) * -0.9).min(-0.04)
+                    let shelf_t = ((sea_t - preview_land[i]) / 0.48).clamp(0.0, 1.0);
+                    (-0.04 - shelf_t * shelf_t * 3.8 + inst_ridge[i] * 1.2 - inst_trench[i] * 2.4)
+                        .min(-0.02)
                 };
                 heights_km.push(e);
                 macro_cells.push(TectonicCell {
@@ -378,6 +589,15 @@ impl TectonicTimeline {
                 plates: plates.clone(),
                 macro_cells,
                 heights_km,
+                landness,
+                crust,
+                orogen: acc_orogen.clone(),
+                arc: acc_arc.clone(),
+                trench: inst_trench,
+                ridge: inst_ridge,
+                rift: inst_rift,
+                old_orogen,
+                hotspot,
             });
         }
 
@@ -403,5 +623,6 @@ mod tests {
         assert_eq!(tl.epochs.len(), TIMELINE_EPOCHS);
         assert_eq!(tl.epochs[0].epoch_ma, 0);
         assert_eq!(tl.epochs[TIMELINE_EPOCHS - 1].epoch_ma, 240);
+        assert!(!tl.epochs[0].landness.is_empty());
     }
 }

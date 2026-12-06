@@ -1915,30 +1915,29 @@ impl TectonicWorld {
                         let is_sea = elev <= 0.0;
                         let c = &mut self.climate.cells[idx];
                         match biome {
-                            Some(b) if b.is_ocean() == is_sea => {
-                                if c.biome_override != Some(b) || c.biome != b {
-                                    c.biome_override = Some(b);
-                                    c.biome = b;
-                                    changed = true;
-                                }
+                            Some(b)
+                                if b.is_ocean() == is_sea
+                                    && (c.biome_override != Some(b) || c.biome != b) =>
+                            {
+                                c.biome_override = Some(b);
+                                c.biome = b;
+                                changed = true;
                             }
-                            None => {
-                                if c.biome_override.is_some() {
-                                    c.biome_override = None;
-                                    c.biome = classify_biome(
-                                        elev,
-                                        c.temp_mean_c,
-                                        c.temp_warm_c,
-                                        c.temp_cold_c,
-                                        c.precip_mm,
-                                        c.aridity_index,
-                                        c.ocean_current_c,
-                                        0.0,
-                                        0.02,
-                                        self.cells.get(idx).map(|t| t.water_flow).unwrap_or(0.0),
-                                    );
-                                    changed = true;
-                                }
+                            None if c.biome_override.is_some() => {
+                                c.biome_override = None;
+                                c.biome = classify_biome(
+                                    elev,
+                                    c.temp_mean_c,
+                                    c.temp_warm_c,
+                                    c.temp_cold_c,
+                                    c.precip_mm,
+                                    c.aridity_index,
+                                    c.ocean_current_c,
+                                    0.0,
+                                    0.02,
+                                    self.cells.get(idx).map(|t| t.water_flow).unwrap_or(0.0),
+                                );
+                                changed = true;
                             }
                             _ => {}
                         }

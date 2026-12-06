@@ -383,7 +383,7 @@ pub fn classify_biome(
     }
 
     // Mediterranean dry-summer chaparral/scrub
-    if summer_dry > 0.42 && temp_mean_c >= 11.0 && temp_mean_c <= 22.0 && aridity_index < 1.10 {
+    if summer_dry > 0.42 && (11.0..=22.0).contains(&temp_mean_c) && aridity_index < 1.10 {
         return BiomeId::MediterraneanScrub;
     }
 
@@ -486,8 +486,7 @@ impl ClimateEngine {
 
         let step_rad = 2.0 / res as f64;
         let cell_km = (step_rad * radius_km) as f32;
-        for i in 0..total {
-            let dir = dirs[i];
+        for &dir in &dirs {
             let ref_up = if dir.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
             let east = ref_up.cross(dir).normalize_or_zero();
             let north = dir.cross(east).normalize_or_zero();
@@ -926,7 +925,7 @@ fn solve_ocean_gyres(
 
         // Check if this latitude band forms an unobstructed circumpolar ocean gateway
         let row_all_sea = (0..w).all(|i| !is_land[j * w + i]);
-        if row_all_sea && abs_lat >= 48.0 && abs_lat <= 68.0 {
+        if row_all_sea && (48.0..=68.0).contains(&abs_lat) {
             if lat_deg > 0.0 {
                 open_north_band = true;
             } else {

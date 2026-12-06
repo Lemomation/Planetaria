@@ -645,13 +645,13 @@ impl TectonicTimeline {
                 macro_cells,
                 heights_km,
                 landness,
-                crust,
+                crust: crust.clone(),
                 orogen: acc_orogen.clone(),
                 arc: acc_arc.clone(),
                 trench: inst_trench,
                 ridge: inst_ridge,
                 rift: inst_rift,
-                old_orogen,
+                old_orogen: old_orogen.clone(),
                 hotspot,
             });
         }
